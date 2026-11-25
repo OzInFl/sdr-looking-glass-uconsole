@@ -86,8 +86,9 @@ def meta_set(k, v): x("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, json.d
 # A site: {"id","name","kind": conventional|capmax|capplus, "rate", "gain", "dwell", "rtls": [serials],
 #          "channels": [{"freq": "453.25000", "label", "cc", "mode": dmr|fm, "ts1": {"tg","label"}, "ts2": {...}, "lpcn"}]}
 PRESETS = [
-    {"id": "bso-detention", "name": "BSO Dept. of Detention (conventional DMR)", "kind": "conventional",
-     "notes": "RadioReference subcat 31016. Conventional MOTOTRBO repeaters; color code / TG / slot from RR.",
+    {"id": "bso-detention", "name": "BSO Dept. of Detention (conventional DMR)", "kind": "conventional", "rate": 1200000,
+     "notes": "RadioReference subcat 31016. Conventional MOTOTRBO repeaters; color code / TG / slot from RR. "
+              "Both repeater groups fit 1.2 MS/s windows, which costs about a third less CPU than 1.92 MS/s (matters on a Pi 3).",
      "channels": [
         {"freq": "453.22500", "label": "Main Jail", "cc": 11, "ts1": {"tg": 109, "label": "Main Jail 1"}, "ts2": {"tg": 110, "label": "Main Jail 2"}},
         {"freq": "453.25000", "label": "North Broward Bureau", "cc": 15, "ts1": {"tg": 101, "label": "North Brwrd1"}, "ts2": {"tg": 102, "label": "North Brwrd2"}},
