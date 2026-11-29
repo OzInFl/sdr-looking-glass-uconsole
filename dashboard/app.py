@@ -3208,7 +3208,8 @@ except Exception:
 
 trbo.register(app, {"publish": publish, "record_position": record_position, "op25_start": op25_start,
                     "op25_stop": op25_stop, "op25_running": lambda: bool(OP25.get("running")) and OP25.get("proc") is not None
-                    and OP25["proc"].poll() is None, "dev": DEV, "tmp": TMP, "rid_alias": rid_alias, "tg_tag": tg_tag})
+                    and OP25["proc"].poll() is None, "dev": DEV, "tmp": TMP, "rid_alias": rid_alias, "tg_tag": tg_tag,
+                     "p25_configured": lambda: bool(SYSTEMS.get("active"))})
 
 if __name__ == "__main__":
     threading.Thread(target=diag_poll_loop, daemon=True).start()

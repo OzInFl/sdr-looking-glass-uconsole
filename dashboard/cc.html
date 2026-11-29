@@ -566,4 +566,19 @@ let busy=false;
 async function poll(){if(busy)return;busy=true;try{const r=await fetch('/api/cc'+(EVALL?'?all=1':''));if(r.ok){D=await r.json();hist();render();}}catch(e){$('stPill').textContent='backend offline';$('stPill').style.color='var(--bad)';}finally{busy=false;}}
 setTab(TABS.some(t=>t[0]===TAB)?TAB:'system'); poll(); setInterval(poll,1000);
 </script>
+<!-- TRBO Monitor owns the radio: say so here, or this page just looks dead -->
+<div id="trboOwn" style="display:none;position:sticky;top:0;z-index:9999;background:#5a3d00;color:#fff;border-bottom:2px solid #f0b429;padding:8px 12px;font:14px system-ui,sans-serif">
+  📡 <b>The radio is in TRBO Monitor mode</b> <span id="trboOwnSite"></span>, so P25 decoding is paused.
+  <a href="/trbo" style="color:#ffd76a;margin-left:10px">Open TRBO Monitor</a>
+  <button id="trboOwnBack" style="margin-left:10px;padding:3px 10px;cursor:pointer">Switch back to P25</button>
+</div>
+<script>
+(function(){const b=document.getElementById('trboOwn');document.body.prepend(b);
+  async function chk(){try{const d=await (await fetch('/api/trbo/owner',{cache:'no-store'})).json();
+    b.style.display=d.active?'block':'none';document.getElementById('trboOwnSite').textContent=d.site?'('+d.site+')':'';}catch(e){}}
+  document.getElementById('trboOwnBack').onclick=async e=>{e.target.disabled=true;e.target.textContent='Switching…';
+    await fetch('/api/trbo/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:false})});
+    setTimeout(()=>{e.target.disabled=false;e.target.textContent='Switch back to P25';chk();},4000);};
+  chk();setInterval(chk,5000);})();
+</script>
 </body></html>

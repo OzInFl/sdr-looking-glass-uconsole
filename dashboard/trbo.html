@@ -284,7 +284,10 @@
   <div class="grid2" style="grid-template-columns:1fr 2fr">
     <div>
       <div class="panel"><div class="phead"><span>Sites</span><span class="r"><button class="sm" id="newSite">New site</button></span></div>
-        <div class="pbody" id="siteList"></div></div>
+        <div class="pbody"><div id="siteList"></div>
+          <label class="small" style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="resumeBoot">
+            Keep monitoring after a reboot</label>
+          <div class="small muted">Off: a reboot puts the radio back on P25 (a restart of the service alone keeps monitoring). On: for a unit that only monitors TRBO.</div></div></div>
       <div class="panel"><div class="phead"><span>Capture plan</span></div><div class="pbody" id="planBox"></div></div>
       <div class="panel" id="lpcnPanel"><div class="phead"><span>Logical channels (Capacity Max)</span></div>
         <div class="pbody"><div class="small muted">Learned automatically when a grant is followed by voice on a frequency we hear. Add any you know.</div>
@@ -666,6 +669,7 @@ async function loadSites(){
     '<button class="sm" data-ed="'+s.id+'">Edit</button><button class="sm go" data-run="'+s.id+'">Monitor</button></div>').join('')||'<div class="empty">No sites.</div>';
   $$('[data-ed]').forEach(b=>b.onclick=()=>edit(SITES.find(s=>s.id===b.dataset.ed)));
   $$('[data-run]').forEach(b=>b.onclick=async()=>{await api('/api/trbo/activate',{site:b.dataset.run,enabled:true});loadSites();$$('#tabs button')[0].click();});
+  $('#resumeBoot').checked=!!d.resume_on_boot;$('#resumeBoot').onchange=e=>api('/api/trbo/activate',{resume_on_boot:e.target.checked});
   if(!ED)edit(SITES.find(s=>s.id===d.active)||SITES[0]);else edit(ED);
   const fs=$('#cFreq');const cur=fs.value;const act=SITES.find(s=>s.id===d.active);
   fs.innerHTML='<option value="">all channels</option>'+(act?act.channels.map(c=>'<option>'+c.freq+'</option>').join(''):'');fs.value=cur;

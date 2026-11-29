@@ -237,6 +237,20 @@ _TA = {}             # (ch, slot) -> talker alias assembly
 def active():
     return bool(meta_get("active_site")) and bool(meta_get("enabled", False))
 
+def _boot_id():
+    try: return open("/proc/sys/kernel/random/boot_id").read().strip()
+    except Exception: return ""
+
+def boot_check():
+    """At service start. Monitoring carries on through a service restart, but after a REBOOT the radio goes back
+    to P25 unless the site is set to keep monitoring ("resume_on_boot": a field unit that only does TRBO)."""
+    boot, last = _boot_id(), meta_get("boot_id")
+    p25 = H.get("p25_configured", lambda: True)()      # nothing to go back to (a TRBO-only Pi): keep monitoring
+    if active() and last and boot and last != boot and not meta_get("resume_on_boot", False) and p25:
+        meta_set("enabled", False); RUN["err"] = None
+        print("TRBO Monitor: rebooted, so the radio is back on P25 (Setup: 'Keep monitoring after a reboot' to change)", flush=True)
+    meta_set("boot_id", boot)
+
 def active_site():
     sid = meta_get("active_site")
     return sites().get(sid) if sid else None
@@ -1233,7 +1247,7 @@ def register(app, hooks):
     op25_stop, op25_running, dev, tmp, rid_alias, tg_tag."""
     from flask import request, jsonify, send_from_directory, Response
     H.update(hooks)
-    db(); seed_presets(); speaker_load()
+    db(); seed_presets(); speaker_load(); boot_check()
     threading.Thread(target=tick, daemon=True).start()
     threading.Thread(target=speaker_loop, daemon=True).start()
 
@@ -1243,6 +1257,12 @@ def register(app, hooks):
     @app.route("/trbo")
     def trbo_page():
         r = send_from_directory(HERE, "trbo.html"); r.headers["Cache-Control"] = "no-store"; return r
+
+    @app.route("/api/trbo/owner")
+    def trbo_owner():
+        """For the P25 pages: is TRBO Monitor using the radio right now?"""
+        s = active_site() if active() else None
+        return jsonify({"active": bool(s), "site": (s or {}).get("name"), "resume_on_boot": bool(meta_get("resume_on_boot", False))})
 
     @app.route("/api/trbo/live")
     def trbo_live(): return jsonify(live())
@@ -1255,6 +1275,7 @@ def register(app, hooks):
             return jsonify({"ok": True, "site": s})
         ss = sites()
         return jsonify({"sites": list(ss.values()), "active": meta_get("active_site"), "enabled": active(),
+                        "resume_on_boot": bool(meta_get("resume_on_boot", False)),
                         "plans": {k: plan(v) for k, v in ss.items()}})
 
     @app.route("/api/trbo/sites/delete", methods=["POST"])
@@ -1269,6 +1290,8 @@ def register(app, hooks):
     def trbo_activate():
         d = request.get_json(force=True) or {}
         if d.get("site"): meta_set("active_site", d["site"])
+        if "resume_on_boot" in d: meta_set("resume_on_boot", bool(d["resume_on_boot"]))
+        if "enabled" not in d and "resume_on_boot" in d: return jsonify({"ok": True, "enabled": active()})
         meta_set("enabled", bool(d.get("enabled", True)))
         RUN["rot"] = 0; RUN["rot_at"] = 0
         restart()
