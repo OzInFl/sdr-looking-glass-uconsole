@@ -58,7 +58,24 @@ def dev_sdr(sdr):
         sdr.update({k: DEV[k] for k in DEV_KEYS})
     for k in DEV_KEYS: sdr.setdefault(k, DEV[k])
     if SDR_KIND == "rtl" and os.environ.get("SDR_ARGS"): sdr["args"] = DEV["args"]   # pinned dongle beats a stored rtl=0
+    elif SDR_KIND == "rtl" and sdr.get("args") != DEV["args"] and not _rtl_serial_present(sdr.get("args")):
+        sdr["args"] = DEV["args"]; sdr["ppm"] = DEV["ppm"]    # a system copied from another station: its dongle isn't here
     return sdr
+
+def _rtl_serial_present(args):
+    """True when args is rtl=<index> or names a serial that is plugged in (sysfs, works while the dongle is open)."""
+    m = re.match(r"rtl=(\S+)$", str(args or ""))
+    if not m or m.group(1).isdigit() and len(m.group(1)) < 3: return True
+    base = "/sys/bus/usb/devices"
+    try:
+        for d in os.listdir(base):
+            try:
+                if open(os.path.join(base, d, "serial")).read().strip() == m.group(1): return True
+            except Exception:
+                continue
+    except Exception:
+        return True
+    return False
 RTL_SDR = os.environ.get("RTL_SDR_BIN") or "rtl_sdr"
 # ---- user crypt keys (testing your own AES/DES/ADP keys). Kept OUT of the DB/export/code dir, owner-only,
 # in OP25's own crypt_keys JSON format so the file is handed to multi_rx as-is. Key material is never sent back.
