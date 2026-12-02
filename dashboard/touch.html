@@ -164,6 +164,7 @@ function renderTrbo() {
         : `<span>${(+c.freq).toFixed(4)} MHz</span>`}</div></div>`;
   }).join("") || `<div class="empty">No repeaters in this site. Tap More → Setup to add them.</div>`;
   if (!L.enabled) setStatus("", "stopped");
+  else if (L.calibrating) setStatus("warn", "calibrating the SDR…");
   else if (/RTL-SDR not found/.test(L.err || "")) setStatus("bad", "no SDR plugged in");
   else if (L.err && !L.running) setStatus("bad", "problem: tap More");
   else if (!L.running) setStatus("warn", "starting…");

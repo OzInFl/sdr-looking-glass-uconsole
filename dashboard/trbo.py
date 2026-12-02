@@ -792,7 +792,9 @@ def tick():
                     c.executemany("INSERT INTO coverage(site,freq,minute,mon,keyed,data) VALUES(?,?,?,?,?,?) "
                                   "ON CONFLICT(site,freq,minute) DO UPDATE SET mon=mon+excluded.mon, keyed=keyed+excluded.keyed, data=data+excluded.data", rows)
                     c.commit()
-            if RUN["on"] and active() and now - RUN["started"] > 60 and now - max(RUN.get("last_line") or 0, RUN["started"]) > 45:
+            if RUN.get("calibrating"):
+                pass                              # the calibration has the dongle; it restarts the decoder itself
+            elif RUN["on"] and active() and now - RUN["started"] > 60 and now - max(RUN.get("last_line") or 0, RUN["started"]) > 45:
                 COUNTS["stall_restarts"] += 1
                 ERRORS.appendleft({"t": now, "err": "no decoder output for 45 s: restarted OP25", "line": ""})
                 RUN["started"] = now
@@ -810,6 +812,147 @@ def tick():
                     threading.Thread(target=H["op25_start"], daemon=True).start()
         except Exception as e:
             RUN["err"] = "tick: %s" % e
+
+# --------------------------------------------------------------------------------- frequency calibration
+# Old RTL dongles (no TCXO) are tens of ppm off and drift a few ppm as they warm up; a DMR receiver more than
+# ~500 Hz off loses most bursts. Calibrate = pause the decoder, capture raw IQ next to a carrier that is always on
+# (a Capacity Max / P25 control channel, else NOAA weather radio), find where the dongle sees it, and store the
+# correction for this dongle. Tuned 200 kHz away from the carrier so the RTL's DC spike can't be mistaken for it.
+CAL = {"state": "idle", "msg": "", "results": [], "ppm": None, "t": 0, "running": False}
+NOAA = [162.400, 162.425, 162.450, 162.475, 162.500, 162.525, 162.550]
+CAL_OFF = 200e3
+CAL_RATE = 1024000
+
+def cal_refs(extra=None):
+    """Reference carriers to try, best first (MHz)."""
+    out = []
+    def add(f, why):
+        try: f = round(float(f), 5)
+        except (TypeError, ValueError): return
+        if 25 < f < 1750 and all(abs(f - r["f"]) > 0.001 for r in out): out.append({"f": f, "why": why})
+    if extra: add(extra, "entered")
+    site = active_site() or {}
+    chans = site.get("channels") or []
+    for c in chans:
+        if re.search(r"control", c.get("label") or "", re.I) and not re.search(r"alt", c.get("label") or "", re.I):
+            add(c["freq"], "%s control channel" % (site.get("name") or "site").split(" - ")[0])
+    for c in chans:
+        if re.search(r"control", c.get("label") or "", re.I): add(c["freq"], "alternate control channel")
+    try:
+        for f in H.get("p25_ccs", lambda: [])(): add(f, "P25 control channel")
+    except Exception:
+        pass
+    for f in NOAA: add(f, "NOAA weather radio")
+    return out
+
+def _measure(args, f_mhz, prior_ppm):
+    """One capture: returns {f, ppm, snr} or {f, err}. The dongle runs with -p 0, so ppm is its absolute error."""
+    import numpy as np
+    ft = f_mhz * 1e6; fc = ft - CAL_OFF
+    path = os.path.join(H.get("tmp") or "/tmp", "cal_iq.bin")
+    m = re.search(r"rtl=(\S+)", args or ""); dev = m.group(1) if m else "0"
+    try:
+        r = subprocess.run(["rtl_sdr", "-d", dev, "-f", str(int(fc)), "-s", str(CAL_RATE), "-g", "40",
+                            "-n", str(CAL_RATE * 4), path], capture_output=True, text=True, timeout=25)
+        raw = np.fromfile(path, dtype=np.uint8)
+    except Exception as e:
+        return {"f": f_mhz, "err": "capture failed: %s" % e}
+    finally:
+        try: os.remove(path)
+        except Exception: pass
+    if raw.size < CAL_RATE * 4:
+        return {"f": f_mhz, "err": "capture failed: %s" % ((r.stderr or "").strip().splitlines() or ["no samples"])[-1]}
+    raw = raw.astype(np.float32) - 127.5
+    iq = (raw[0::2] + 1j * raw[1::2])[CAL_RATE // 4:]              # skip the tuner settling
+    n = 1 << 15; segs = len(iq) // n; win = np.hanning(n); psd = np.zeros(n)
+    for k in range(segs):
+        psd += np.abs(np.fft.fftshift(np.fft.fft(iq[k * n:(k + 1) * n] * win))) ** 2
+    freqs = np.fft.fftshift(np.fft.fftfreq(n, 1.0 / CAL_RATE)) + fc
+    # where the carrier should be if the dongle is off by prior_ppm (-p 0 capture: it shows up at ft*(1-ppm))
+    span = (25 if prior_ppm else 120) * 1e-6 * ft
+    exp = ft * (1 - (prior_ppm or 0) * 1e-6)
+    sel = (freqs > exp - span) & (freqs < exp + span)
+    if sel.sum() < 10: return {"f": f_mhz, "err": "search window outside the capture"}
+    p, fr = psd[sel], freqs[sel]
+    k = max(1, int(10e3 / (CAL_RATE / n)))                          # strongest ~10 kHz wide region
+    peak = fr[int(np.argmax(np.convolve(p, np.ones(k), "same")))]
+    far = (np.abs(freqs - peak) > 30e3) & (np.abs(freqs - fc) > 5e3) & (np.abs(freqs - fc) < CAL_RATE * 0.4)
+    noise = float(np.median(psd[far])) if far.any() else float(np.median(psd))
+    near = (freqs > peak - 7e3) & (freqs < peak + 7e3)
+    pw = np.clip(psd[near] - noise, 0, None)
+    if pw.sum() <= 0: return {"f": f_mhz, "err": "no carrier"}
+    centroid = float((pw * freqs[near]).sum() / pw.sum())
+    snr = 10 * np.log10(float(psd[(freqs > peak - 5e3) & (freqs < peak + 5e3)].mean()) / max(noise, 1e-9))
+    return {"f": f_mhz, "ppm": round(-(centroid - ft) / ft * 1e6, 1), "snr": round(snr, 1)}
+
+def _save_ppm(ppm, ref):
+    dev = H["dev"]
+    dev["ppm"] = float(ppm)
+    saved = False
+    try:          # the service's start-up setting, so P25 and the next start use it too (needs sudo -n; best effort)
+        path = "/etc/default/sdr-looking-glass"
+        txt = open(path).read() if os.path.exists(path) else ""
+        line = "SDR_PPM=%d" % ppm
+        txt = re.sub(r"(?m)^SDR_PPM=.*$", line, txt) if re.search(r"(?m)^SDR_PPM=", txt) else txt + ("" if txt.endswith("\n") or not txt else "\n") + line + "\n"
+        saved = subprocess.run(["sudo", "-n", "tee", path], input=txt, capture_output=True, text=True, timeout=10).returncode == 0
+    except Exception:
+        pass
+    meta_set("ppm_cal", {"args": dev["args"], "ppm": ppm, "t": time.time(), "ref": ref, "in_env": saved})
+
+def cal_apply_saved():
+    """At start: a calibration the settings file couldn't take (no sudo) still applies to the same dongle."""
+    c = meta_get("ppm_cal") or {}
+    if c and not c.get("in_env") and c.get("args") == H["dev"].get("args") and c.get("ppm") is not None:
+        H["dev"]["ppm"] = float(c["ppm"])
+
+def calibrate(extra=None):
+    dev = H["dev"]; prior = float(dev.get("ppm") or 0.0)
+    CAL.update(state="running", msg="pausing the decoder", results=[], ppm=None, t=time.time(), running=True, prior=prior)
+    RUN["calibrating"] = True
+    good = []
+    try:
+        H["op25_stop"](); RUN["on"] = False
+        time.sleep(1.5)
+        if not rtl_present():
+            CAL.update(state="error", msg="no RTL-SDR plugged in"); return
+        for i, ref in enumerate(cal_refs(extra)[:8]):
+            CAL["msg"] = "measuring %.4f MHz (%s)" % (ref["f"], ref["why"])
+            r = _measure(dev["args"], ref["f"], prior)
+            r["why"] = r.get("why") or ref["why"]
+            if "ppm" in r and r["snr"] >= 10: good.append(r)
+            elif "ppm" in r: r["weak"] = True
+            CAL["results"].append(r)
+            if any(g["snr"] >= 18 for g in good) or (len(good) >= 2 and
+                                                    max(g["ppm"] for g in good) - min(g["ppm"] for g in good) <= 2):
+                break
+            if good and len(CAL["results"]) - CAL["results"].index(good[-1]) > 2:
+                break                             # one usable reading and nothing better nearby: keep the pause short
+            if not good and i == 0 and not extra and "ppm" in r:   # nothing near the prior: widen the search
+                prior = 0.0
+        if not good:
+            CAL.update(state="error", msg="no reference signal strong enough (antenna connected? try entering a "
+                       "frequency that is always on the air)")
+            return
+        best = sorted(good, key=lambda g: -g["snr"])
+        pp = sorted(g["ppm"] for g in good)
+        ppm = int(round(best[0]["ppm"] if best[0]["snr"] >= 18 else pp[len(pp) // 2]))
+        _save_ppm(ppm, best[0]["f"])
+        CAL.update(state="done", ppm=ppm, msg="correction %+d ppm (was %+g) from %.4f MHz, %.0f dB above noise"
+                   % (ppm, CAL["prior"], best[0]["f"], best[0]["snr"]))
+        COUNTS["calibrations"] += 1
+    except Exception as e:
+        CAL.update(state="error", msg="calibration failed: %s" % e)
+    finally:
+        CAL["running"] = False; CAL["t"] = time.time()
+        RUN["calibrating"] = False; RUN["started"] = time.time()
+        threading.Thread(target=H["op25_start"], daemon=True).start()
+
+def cal_status():
+    d = {k: CAL.get(k) for k in ("state", "msg", "results", "ppm", "t", "running")}
+    d["current"] = float(H["dev"].get("ppm") or 0.0)
+    d["last"] = meta_get("ppm_cal")
+    d["refs"] = cal_refs()[:4]
+    return d
 
 # --------------------------------------------------------------------------------- live snapshot
 def live():
@@ -841,6 +984,7 @@ def live():
                           "slots": slots})
         wins = RUN["wins"]
         return {"enabled": active(), "running": RUN["on"] and H["op25_running"](), "site": site, "err": RUN["err"],
+                "calibrating": bool(RUN.get("calibrating")), "ppm": float(H["dev"].get("ppm") or 0.0),
                 "windows": [dict(w, monitored=(i in RUN["assign"])) for i, w in enumerate(wins)],
                 "rotating": len(wins) > len(RUN["assign"]) if wins else False,
                 "next_rotate": (RUN["rot_at"] + float((site or {}).get("dwell") or 300) - now) if len(wins) > len(RUN["assign"]) else None,
@@ -1253,7 +1397,7 @@ def register(app, hooks):
     op25_stop, op25_running, dev, tmp, rid_alias, tg_tag."""
     from flask import request, jsonify, send_from_directory, Response
     H.update(hooks)
-    db(); seed_presets(); speaker_load(); boot_check()
+    db(); seed_presets(); speaker_load(); boot_check(); cal_apply_saved()
     threading.Thread(target=tick, daemon=True).start()
     threading.Thread(target=speaker_loop, daemon=True).start()
 
@@ -1272,6 +1416,17 @@ def register(app, hooks):
 
     @app.route("/api/trbo/live")
     def trbo_live(): return jsonify(live())
+
+    @app.route("/api/trbo/calibrate", methods=["GET", "POST"])
+    def trbo_calibrate():
+        """GET: status, current correction and the reference signals it would use. POST {freq?}: start (~20 s,
+        the decoder pauses meanwhile)."""
+        if request.method == "POST":
+            if CAL["running"]: return jsonify(dict(cal_status(), ok=False, err="already calibrating"))
+            d = request.get_json(silent=True) or {}
+            CAL.update(state="running", running=True, msg="starting", results=[])
+            threading.Thread(target=calibrate, args=(d.get("freq") or None,), daemon=True).start()
+        return jsonify(dict(cal_status(), ok=True))
 
     @app.route("/api/trbo/sites", methods=["GET", "POST"])
     def trbo_sites():

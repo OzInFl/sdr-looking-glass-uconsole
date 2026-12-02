@@ -288,6 +288,16 @@
           <label class="small" style="display:flex;gap:6px;align-items:center;margin-top:8px"><input type="checkbox" id="resumeBoot">
             Keep monitoring after a reboot</label>
           <div class="small muted">Off: a reboot puts the radio back on P25 (a restart of the service alone keeps monitoring). On: for a unit that only monitors TRBO.</div></div></div>
+      <div class="panel" id="calPanel"><div class="phead"><span>Frequency calibration</span><span class="r small muted" id="calNow"></span></div>
+        <div class="pbody">
+          <div class="small muted">Older RTL dongles are often 20–100 ppm off and drift a few ppm as they warm up, which costs decodes (newer TCXO dongles stay within about 1 ppm). Calibrate after a new dongle is plugged in and has run for 10 minutes. Monitoring pauses for about 20 seconds.</div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap">
+            <button class="sm go" id="calBtn">Calibrate</button>
+            <input id="calFreq" placeholder="reference MHz (optional)" style="width:180px">
+          </div>
+          <div class="small" id="calMsg" style="margin-top:6px"></div>
+          <table class="small" id="calTbl" style="display:none;margin-top:4px"><thead><tr><th>reference</th><th class="r">error</th><th class="r">signal</th></tr></thead><tbody id="calRes"></tbody></table>
+        </div></div>
       <div class="panel"><div class="phead"><span>Capture plan</span></div><div class="pbody" id="planBox"></div></div>
       <div class="panel" id="lpcnPanel"><div class="phead"><span>Logical channels (Capacity Max)</span></div>
         <div class="pbody"><div class="small muted">Learned automatically when a grant is followed by voice on a frequency we hear. Add any you know.</div>
@@ -670,10 +680,41 @@ async function loadSites(){
   $$('[data-ed]').forEach(b=>b.onclick=()=>edit(SITES.find(s=>s.id===b.dataset.ed)));
   $$('[data-run]').forEach(b=>b.onclick=async()=>{await api('/api/trbo/activate',{site:b.dataset.run,enabled:true});loadSites();$$('#tabs button')[0].click();});
   $('#resumeBoot').checked=!!d.resume_on_boot;$('#resumeBoot').onchange=e=>api('/api/trbo/activate',{resume_on_boot:e.target.checked});
+  calLoad();
   if(!ED)edit(SITES.find(s=>s.id===d.active)||SITES[0]);else edit(ED);
   const fs=$('#cFreq');const cur=fs.value;const act=SITES.find(s=>s.id===d.active);
   fs.innerHTML='<option value="">all channels</option>'+(act?act.channels.map(c=>'<option>'+c.freq+'</option>').join(''):'');fs.value=cur;
 }
+let CALT=null;
+const sppm=p=>(p>0?'+':p<0?'−':'')+Math.abs(Math.round(p*10)/10)+' ppm';
+async function calLoad(){
+  let c;try{c=await api('/api/trbo/calibrate');}catch(e){return;}
+  renderCal(c);
+}
+function renderCal(c){
+  $('#calNow').textContent='now '+sppm(c.current||0);
+  const run=!!c.running;$('#calBtn').disabled=run;$('#calBtn').textContent=run?'Calibrating…':'Calibrate';
+  const refs=(c.refs||[]).map(r=>r.f.toFixed(4)+' ('+esc(r.why)+')');
+  let m='';
+  if(run)m='<b>'+esc(c.msg||'working')+'…</b>';
+  else if(c.state==='done')m='<b class="stat-ok">Done:</b> '+esc(c.msg);
+  else if(c.state==='error')m='<b class="stat-bad">Not calibrated:</b> '+esc(c.msg);
+  else if(c.last)m='Last calibrated '+new Date(c.last.t*1000).toLocaleString()+' against '+Number(c.last.ref).toFixed(4)+' MHz.';
+  if(!run&&refs.length)m+='<div class="muted">Measures against: '+refs.slice(0,3).join(', ')+(refs.length>3?' …':'')+'</div>';
+  $('#calMsg').innerHTML=m;
+  const rs=c.results||[];$('#calTbl').style.display=rs.length?'':'none';
+  const nw=' style="white-space:nowrap"';
+  $('#calRes').innerHTML=rs.map(r=>'<tr><td><span class="mono">'+r.f.toFixed(4)+'</span> <span class="muted">'+esc(r.why||'')+'</span></td>'+
+    (r.err?'<td colspan="2" class="muted r">'+esc(r.err)+'</td>':
+     r.weak?'<td class="r muted"'+nw+'>no usable signal</td><td class="r muted"'+nw+'>'+r.snr+' dB</td>':
+     '<td class="r mono"'+nw+'>'+sppm(r.ppm)+'</td><td class="r"'+nw+'>'+r.snr+' dB</td>')+'</tr>').join('');
+  clearTimeout(CALT);if(run)CALT=setTimeout(calLoad,1000);
+}
+$('#calBtn').onclick=async()=>{
+  const f=$('#calFreq').value.trim();
+  if(f&&!(parseFloat(f)>25&&parseFloat(f)<1750)){$('#calMsg').innerHTML='<b class="stat-bad">Enter the reference frequency in MHz, e.g. 162.550</b>';return;}
+  renderCal(await api('/api/trbo/calibrate',f?{freq:parseFloat(f)}:{}));
+};
 function edit(s){
   ED=s?JSON.parse(JSON.stringify(s)):{name:'New site',kind:'conventional',rate:1920000,gain:'LNA:40',dwell:300,rtls:[],channels:[]};
   $('#edTitle').textContent=ED.id?'Edit site':'New site';
