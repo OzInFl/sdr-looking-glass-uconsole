@@ -23,13 +23,14 @@
   main{display:grid;grid-template-columns:1fr 214px;gap:10px;padding:10px;min-height:0}
   /* repeaters */
   .reps{display:grid;gap:8px;min-height:0;grid-auto-rows:1fr}
-  .rep{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:7px 9px;display:flex;flex-direction:column;gap:5px;min-height:0;overflow:hidden}
+  .rep{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:6px 9px;display:flex;flex-direction:column;gap:4px;min-height:0;overflow:hidden}
   .rep.on{border-color:var(--accent)}
+  .rep.em{border-color:var(--bad)}
   .rep.dim{opacity:.45}
   .rn{display:flex;align-items:baseline;gap:8px;min-width:0}
   .rn b{font-size:16px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
   .rn span{font-size:12px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
-  .sl{flex:1;min-height:26px;display:flex;align-items:center;gap:7px;padding:0 8px;border-radius:9px;background:var(--panel-2);color:var(--muted);
+  .sl{flex:1;min-height:22px;display:flex;align-items:center;gap:7px;padding:0 8px;border-radius:9px;background:var(--panel-2);color:var(--muted);
     font-size:14px;font-weight:700;min-width:0}
   .sl .ts{font-size:11px;font-weight:800;opacity:.75}
   .sl .tg{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -38,7 +39,11 @@
   .sl.hang{background:#4a2d14;color:var(--text)}
   .sl.emerg{background:var(--bad);color:#fff}
   .sl.none{opacity:.5;font-weight:600}
-  .bar{height:5px;border-radius:3px;background:var(--panel-2);overflow:hidden}
+  .ft{display:flex;align-items:center;gap:7px;font-size:11px;line-height:12px;color:var(--muted);white-space:nowrap;flex:none}
+  .ft span{overflow:hidden;text-overflow:ellipsis}
+  .ft .who{color:var(--text);font-weight:700;font-size:12px}
+  .ft .who.em{color:var(--bad);font-weight:800}
+  .bar{flex:1;height:5px;border-radius:3px;background:var(--panel-2);overflow:hidden}
   .bar i{display:block;height:100%;background:var(--accent-2,#ffb066);border-radius:3px}
   /* today column */
   .today{display:flex;flex-direction:column;gap:8px;min-height:0}
@@ -54,12 +59,16 @@
   .tgr b{font-size:17px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .tgr span{color:var(--muted);font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
   .tgr.emerg{border-color:var(--bad)}
+  .enc{font-size:10px;font-weight:800;padding:1px 5px;border-radius:5px;border:1.5px solid currentColor;vertical-align:2px}
   .badge{font-size:11px;font-weight:800;padding:2px 6px;border-radius:6px;background:var(--bad);color:#fff}
   .empty{color:var(--muted);font-size:16px;padding:20px;text-align:center}
   /* buttons */
   footer{display:flex;gap:8px;padding:0 10px 8px}
   footer button{flex:1;border:1px solid var(--line);background:var(--panel-2);color:var(--text);border-radius:var(--r);
     font:800 16px/1.1 inherit;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;cursor:pointer;min-width:0}
+  footer button>span{display:inline-flex;align-items:center;gap:7px}
+  footer svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+  #bSpk:not(.on) .wave{opacity:.25}
   footer button small{font-size:12px;font-weight:700;color:var(--muted)}
   footer button.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
   footer button.on small{color:var(--accent-ink)}
@@ -97,11 +106,11 @@
 </main>
 
 <footer>
-  <button id="bSpk">🔈 Speaker<small id="spkTxt">off</small></button>
-  <button id="bMode">⇄ Switch<small id="modeTxt">to P25</small></button>
-  <button id="bMap">🗺 Map<small>GPS fixes</small></button>
-  <button id="bMore">☰ More<small>full detail</small></button>
-  <button id="bDesk" hidden>⌂ Desktop<small>leave full screen</small></button>
+  <button id="bSpk"><span><svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="wave" d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/></svg>Speaker</span><small id="spkTxt">off</small></button>
+  <button id="bMode"><span><svg viewBox="0 0 24 24"><path d="M4 8h14l-4-4M20 16H6l4 4"/></svg>Switch</span><small id="modeTxt">to P25</small></button>
+  <button id="bMap"><span><svg viewBox="0 0 24 24"><path d="M12 21s-6-5.6-6-11a6 6 0 0 1 12 0c0 5.4-6 11-6 11z"/><circle cx="12" cy="10" r="2.2"/></svg>Map</span><small>GPS fixes</small></button>
+  <button id="bMore"><span><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>More</span><small>full detail</small></button>
+  <button id="bDesk" hidden><span><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7M6 9.5V20h12V9.5"/></svg>Desktop</span><small>leave full screen</small></button>
 </footer>
 <div id="hint"></div>
 
@@ -128,9 +137,8 @@ function slotHTML(c, s) {
   if (/control/i.test(c.label || "") && !s.active) return `<div class="sl none"><span class="tg">${c.keyed ? "control channel" : "–"}</span></div>`;
   if (s.active) {
     const name = s.tglabel || (s.tg != null ? (s.ctype === "private" ? "Private " : "TG ") + s.tg : "Voice");
-    const who = s.srclabel || (s.src ? "ID " + s.src : "");
     return `<div class="sl ${s.emerg ? "emerg" : "act"}"><span class="ts">TS${s.slot}</span>
-      <span class="tg">${s.emerg ? "EMERGENCY · " : ""}${s.enc ? "🔒 " : ""}${esc(name)}${who ? " · " + esc(who) : ""}</span><span class="rt">${mmss(s.secs)}</span></div>`;
+      <span class="tg">${s.enc ? '<span class="enc">ENC</span> ' : ""}${esc(name)}</span><span class="rt">${mmss(s.secs)}</span></div>`;
   }
   if (!s.cfg_tg && !s.cfg_label) return `<div class="sl none"><span class="ts">TS${s.slot}</span><span class="tg">–</span></div>`;
   return `<div class="sl ${s.hang ? "hang" : ""}"><span class="ts">TS${s.slot}</span><span class="tg">${esc(s.cfg_label || "TG " + s.cfg_tg)}</span></div>`;
@@ -145,14 +153,21 @@ function renderTrbo() {
   $("#reps").style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
   $("#reps").innerHTML = chans.map(c => {
     const on = c.slots.some(s => s.active), u = util[c.freq];
-    return `<div class="rep ${on ? "on" : ""} ${c.monitored ? "" : "dim"}">
-      <div class="rn"><b>${esc(c.label || c.freq)}</b><span>${c.monitored ? (u != null ? Math.round(u * 100) + "% busy today" : (+c.freq).toFixed(4)) : "other window"}</span></div>
+    const live = c.slots.filter(s => s.active), em = live.some(s => s.emerg);
+    const who = live.map(s => s.srclabel || (s.src ? "ID " + s.src : "")).filter(Boolean).join(" · ");
+    return `<div class="rep ${on ? "on" : ""} ${em ? "em" : ""} ${c.monitored ? "" : "dim"}">
+      <div class="rn"><b>${esc(c.label || c.freq)}</b></div>
       ${c.slots.map(s => slotHTML(c, s)).join("")}
-      ${u != null ? `<div class="bar" title="Share of monitored time with voice today"><i style="width:${Math.min(100, u * 100).toFixed(1)}%"></i></div>` : ""}</div>`;
+      <div class="ft">${on ? `<span class="who ${em ? "em" : ""}">${em ? "EMERGENCY" + (who ? " · " : "") : ""}${esc(who || "talking")}</span>`
+        : !c.monitored ? "<span>other capture window</span>"
+        : u != null ? `<div class="bar" title="Share of monitored time with voice today"><i style="width:${Math.min(100, u * 100).toFixed(1)}%"></i></div><span>${Math.round(u * 100)}% busy today</span>`
+        : `<span>${(+c.freq).toFixed(4)} MHz</span>`}</div></div>`;
   }).join("") || `<div class="empty">No repeaters in this site. Tap More → Setup to add them.</div>`;
   if (!L.enabled) setStatus("", "stopped");
+  else if (/RTL-SDR not found/.test(L.err || "")) setStatus("bad", "no SDR plugged in");
+  else if (L.err && !L.running) setStatus("bad", "problem: tap More");
   else if (!L.running) setStatus("warn", "starting…");
-  else if (L.err) setStatus("bad", "problem");
+  else if (L.err) setStatus("warn", "running, with a warning");
   else setStatus("ok", L.rotating ? "live · rotating windows" : "live");
   const sp = L.speaker || {}; $("#bSpk").classList.toggle("on", !!sp.on); $("#spkTxt").textContent = sp.on ? (sp.mode === "selected" ? "on · chosen TGs" : "on") : "off";
   const r = (L.recent || [])[0];
@@ -168,6 +183,11 @@ function renderToday() {
 }
 
 /* ---------- P25: control channel health + talkgroups heard most recently */
+function lastSeen(v) {     // epoch seconds, or OP25's "MM/DD/YY HH:MM:SS.ffffff"
+  if (typeof v === "number") return ago(v);
+  const m = /(\d\d)\/(\d\d)\/(\d\d) (\d\d):(\d\d):(\d\d)/.exec(v || "");
+  return m ? ago(new Date(2000 + +m[3], m[1] - 1, +m[2], +m[4], +m[5], +m[6]).getTime() / 1000) : String(v || "");
+}
 function renderP25() {
   const d = CC; if (!d) return;
   const sys = (d.systems || {})[d.active];
@@ -179,14 +199,14 @@ function renderP25() {
   else if (rate > 3) setStatus("ok", "locked");
   else setStatus("warn", "searching…");
   const s = d.system || {};
-  $("#ccSys").textContent = [s.wacn && "WACN " + s.wacn, s.sysid && "SYS " + s.sysid].filter(Boolean).join(" · ") || "–";
-  $("#ccIds").textContent = s.nac ? "NAC " + s.nac : "";
+  $("#ccSys").textContent = s.wacn ? "WACN " + s.wacn : "–";
+  $("#ccIds").textContent = [s.sysid && "System " + s.sysid, s.nac && "NAC " + s.nac].filter(Boolean).join(" · ");
   const tgs = d.talkgroups || [];
   $("#ccSeen").textContent = tgs.length + " talkgroups";
   $("#ccSeenSub").textContent = (d.radios || []).length + " radios";
   $("#p25tgs").innerHTML = tgs.slice(0, 6).map(t => `<div class="tgr ${t.emergency ? "emerg" : ""}">
-      ${t.emergency ? '<span class="badge">EMERG</span>' : ""}<b>${t.encrypted ? "🔒 " : ""}${esc(t.tag || "TG " + t.tgid)}</b>
-      <span>${t.last_rid ? "ID " + esc(t.last_rid) + " · " : ""}${esc(String(t.last || "").slice(-8))}</span></div>`).join("")
+      ${t.emergency ? '<span class="badge">EMERG</span>' : ""}<b>${t.encrypted ? '<span class="enc">ENC</span> ' : ""}${esc(t.tag || "TG " + t.tgid)}</b>
+      <span>${t.last_rid ? "ID " + esc(t.last_rid) + " · " : ""}${esc(lastSeen(t.last))}</span></div>`).join("")
     || `<div class="empty">No talkgroup activity yet.</div>`;
 }
 
@@ -197,6 +217,12 @@ function setMode(m) {
   $("#modeTag").textContent = m === "trbo" ? "TRBO" : "P25";
   $("#modeTxt").textContent = m === "trbo" ? "to P25" : "to TRBO";
   $("#bSpk").hidden = $("#bMap").hidden = m !== "trbo";
+  hint();
+}
+let INFO = null;
+function hint() {
+  if (!INFO) return; const ip = (INFO.ips || [])[0], path = MODE === "p25" ? "/" : "/trbo";
+  $("#hint").innerHTML = `Full detail from any browser on the network: <b>http://${esc(INFO.host)}.local:8080${path}</b>` + (ip ? `  or  <b>http://${esc(ip)}:8080${path}</b>` : "");
 }
 async function poll() {
   try {
@@ -231,10 +257,7 @@ $("#bMap").onclick = () => location.href = "/trbo" + (KIOSK ? "?kiosk=1" : "") +
 $("#bMore").onclick = () => location.href = (MODE === "trbo" ? "/trbo" : "/") + (KIOSK ? "?kiosk=1" : "");
 $("#bDesk").hidden = !(KIOSK && LOCAL);
 $("#bDesk").onclick = () => api("/api/kiosk/exit", {});
-api("/api/kiosk/info").then(i => {
-  const ip = (i.ips || [])[0];
-  $("#hint").innerHTML = `Full detail from any browser on the network: <b>http://${esc(i.host)}.local:8080/trbo</b>` + (ip ? `  or  <b>http://${esc(ip)}:8080/trbo</b>` : "");
-}).catch(() => {});
+api("/api/kiosk/info").then(i => { INFO = i; hint(); }).catch(() => {});
 poll(); setTimeout(pollToday, 1500);     // after the first poll has decided the mode
 </script>
 </body></html>

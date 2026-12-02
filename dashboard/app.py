@@ -1219,7 +1219,7 @@ def _op25_start():
             env = dict(os.environ); env["PYTHONPATH"] = HERE + os.pathsep + env.get("PYTHONPATH", "")   # tk_lgslot.py lives here
             p = subprocess.Popen([OP25_PY, "multi_rx.py", "-v", "10", "-c", cfg], env=env,
                                  cwd=APPS, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
-            OP25.update(proc=p, running=True, error=None, since=time.time(), trbo=True); trbo.RUN["on"] = True
+            OP25.update(proc=p, running=True, error=None, since=time.time(), trbo=True); trbo.RUN["on"] = True; trbo.RUN["err"] = None
             threading.Thread(target=_reader, args=(p,), daemon=True).start()
         except Exception as e:
             OP25["error"] = "TRBO: %s" % e; OP25["running"] = False; trbo.RUN["err"] = str(e)

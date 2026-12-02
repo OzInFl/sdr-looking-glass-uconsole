@@ -797,6 +797,12 @@ def tick():
                 ERRORS.appendleft({"t": now, "err": "no decoder output for 45 s: restarted OP25", "line": ""})
                 RUN["started"] = now
                 threading.Thread(target=H["op25_start"], daemon=True).start()
+            elif (active() and not RUN["on"] and "RTL-SDR not found" in (RUN.get("err") or "")
+                  and now - RUN.get("hotplug_at", 0) >= 10):
+                RUN["hotplug_at"] = now           # dongle missing at start: begin as soon as it is plugged in
+                if rtl_present():
+                    COUNTS["rtl_hotplug"] += 1
+                    threading.Thread(target=H["op25_start"], daemon=True).start()
             elif running and len(RUN["wins"]) > len(RUN["assign"]):
                 site = active_site() or {}
                 if now - RUN["rot_at"] >= float(site.get("dwell") or 300):
