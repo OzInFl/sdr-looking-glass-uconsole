@@ -10,7 +10,7 @@ Storage (next to this script):
   lookingglass.db - SQLite store: systems registry + talkgroup/radio tags (see db.py)
   legacy systems.json / tags.json / rids.json are imported once then archived
 """
-import os, re, json, time, threading, queue, collections, subprocess, signal, atexit, sys, tempfile, struct
+import os, re, json, time, threading, queue, collections, subprocess, signal, atexit, sys, tempfile, struct, socket
 import urllib.request
 import numpy as np
 import db                                 # SQLite flat-file store (systems / tags / rids)
@@ -1802,6 +1802,27 @@ def _run_data_probe(freq_mhz, secs=75):
     return result
 
 # ----------------------------------------------------------------- routes
+@app.route("/touch")
+def touch_page():
+    """Large touchscreen view (kiosk on a Raspberry Pi station, or a phone): on air now, today's totals, big buttons."""
+    resp = send_from_directory(HERE, "touch.html")
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    return resp
+
+@app.route("/api/kiosk/info")
+def kiosk_info():
+    """Where to reach the full pages from another computer (shown at the bottom of the touch view)."""
+    try: ips = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3).stdout.split()
+    except Exception: ips = []
+    return jsonify({"host": socket.gethostname(), "ips": [i for i in ips if ":" not in i][:2]})
+
+@app.route("/api/kiosk/exit", methods=["POST"])
+def kiosk_exit():
+    """Close the full-screen kiosk browser (its Desktop button). Only from the machine itself."""
+    if request.remote_addr not in ("127.0.0.1", "::1"): return jsonify({"ok": False, "err": "local only"}), 403
+    subprocess.run(["pkill", "-f", "--", "--class=kiosk"], timeout=5)
+    return jsonify({"ok": True})
+
 @app.route("/")
 def index():
     resp = send_from_directory(HERE, "index.html")

@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Touch View - SDR Looking Glass</title>
+<!-- Large, glanceable view for a 7" touchscreen (800x480) or a phone: what is on the air right now, today's
+     totals, and big buttons. The detailed pages (/trbo, /, /cc) stay the place for analysis. -->
+<style>
+  [hidden]{display:none!important}
+  :root{--bg:#14110f;--panel:#1d1916;--panel-2:#262019;--line:#3a3027;--text:#f3ece4;--muted:#a8998a;
+    --accent:#ff7a1a;--accent-ink:#1b0f05;--ok:#5fd38d;--warn:#ffcc4d;--bad:#ff5a52;--off:#6b5e52;--r:14px}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);overflow:hidden;
+    font:15px/1.25 "Nunito Sans","Noto Sans",system-ui,sans-serif;user-select:none}
+  body{display:grid;grid-template-rows:52px 1fr 66px 22px}
+  header{display:flex;align-items:center;gap:12px;padding:0 14px;border-bottom:1px solid var(--line);
+    background:linear-gradient(90deg,#2a1a0e,var(--panel) 45%)}
+  .tag{font-weight:800;font-size:13px;letter-spacing:.12em;padding:4px 9px;border-radius:8px;background:var(--accent);color:var(--accent-ink)}
+  #title{font-weight:800;font-size:19px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+  .status{display:inline-flex;align-items:center;gap:7px;font-weight:700;font-size:14px;color:var(--muted);white-space:nowrap}
+  .dot{width:11px;height:11px;border-radius:50%;background:var(--off)}
+  .status.ok .dot{background:var(--ok)}.status.warn .dot{background:var(--warn)}.status.bad .dot{background:var(--bad)}
+  #clock{font-size:21px;font-weight:800;font-variant-numeric:tabular-nums}
+  main{display:grid;grid-template-columns:1fr 214px;gap:10px;padding:10px;min-height:0}
+  /* repeaters */
+  .reps{display:grid;gap:8px;min-height:0;grid-auto-rows:1fr}
+  .rep{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:7px 9px;display:flex;flex-direction:column;gap:5px;min-height:0;overflow:hidden}
+  .rep.on{border-color:var(--accent)}
+  .rep.dim{opacity:.45}
+  .rn{display:flex;align-items:baseline;gap:8px;min-width:0}
+  .rn b{font-size:16px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+  .rn span{font-size:12px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+  .sl{flex:1;min-height:26px;display:flex;align-items:center;gap:7px;padding:0 8px;border-radius:9px;background:var(--panel-2);color:var(--muted);
+    font-size:14px;font-weight:700;min-width:0}
+  .sl .ts{font-size:11px;font-weight:800;opacity:.75}
+  .sl .tg{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .sl .rt{font-variant-numeric:tabular-nums;font-size:13px}
+  .sl.act{background:var(--accent);color:var(--accent-ink)}
+  .sl.hang{background:#4a2d14;color:var(--text)}
+  .sl.emerg{background:var(--bad);color:#fff}
+  .sl.none{opacity:.5;font-weight:600}
+  .bar{height:5px;border-radius:3px;background:var(--panel-2);overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--accent-2,#ffb066);border-radius:3px}
+  /* today column */
+  .today{display:flex;flex-direction:column;gap:8px;min-height:0}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:8px 12px;min-height:0}
+  .stat label{display:block;font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);font-weight:700}
+  .stat b{display:block;font-size:34px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.1}
+  .stat.small b{font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stat .sub{display:block;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* P25 */
+  .cc{display:flex;flex-direction:column;gap:8px;min-height:0}
+  .tgl{display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden}
+  .tgr{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:7px 12px;min-height:0}
+  .tgr b{font-size:17px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tgr span{color:var(--muted);font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
+  .tgr.emerg{border-color:var(--bad)}
+  .badge{font-size:11px;font-weight:800;padding:2px 6px;border-radius:6px;background:var(--bad);color:#fff}
+  .empty{color:var(--muted);font-size:16px;padding:20px;text-align:center}
+  /* buttons */
+  footer{display:flex;gap:8px;padding:0 10px 8px}
+  footer button{flex:1;border:1px solid var(--line);background:var(--panel-2);color:var(--text);border-radius:var(--r);
+    font:800 16px/1.1 inherit;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;cursor:pointer;min-width:0}
+  footer button small{font-size:12px;font-weight:700;color:var(--muted)}
+  footer button.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+  footer button.on small{color:var(--accent-ink)}
+  footer button:active{transform:scale(.97)}
+  footer button:disabled{opacity:.4}
+  #hint{font-size:12px;color:var(--muted);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 10px}
+  #hint b{color:var(--text)}
+  @media (max-width:620px){main{grid-template-columns:1fr}.today{display:none}}
+</style></head>
+<body>
+<header>
+  <span class="tag" id="modeTag">TRBO</span>
+  <div id="title">…</div>
+  <span class="status" id="status"><span class="dot"></span><span id="statusTxt">connecting</span></span>
+  <div id="clock">--:--</div>
+</header>
+
+<main id="vTrbo">
+  <section class="reps" id="reps"></section>
+  <aside class="today">
+    <div class="stat"><label>Calls today</label><b id="tCalls">–</b></div>
+    <div class="stat"><label>Airtime today</label><b id="tAir">–</b></div>
+    <div class="stat small"><label>Busiest talkgroup</label><b id="tTop">–</b><span class="sub" id="tTopSub"></span></div>
+    <div class="stat small"><label>Last call</label><b id="tLast">–</b><span class="sub" id="tLastSub"></span></div>
+  </aside>
+</main>
+
+<main id="vP25" hidden>
+  <section class="tgl" id="p25tgs"></section>
+  <aside class="today">
+    <div class="stat"><label>Control channel</label><b id="ccRate">–</b><span class="sub">messages per second</span></div>
+    <div class="stat small"><label>System</label><b id="ccSys">–</b><span class="sub" id="ccIds"></span></div>
+    <div class="stat small"><label>Seen since start</label><b id="ccSeen">–</b><span class="sub" id="ccSeenSub"></span></div>
+  </aside>
+</main>
+
+<footer>
+  <button id="bSpk">🔈 Speaker<small id="spkTxt">off</small></button>
+  <button id="bMode">⇄ Switch<small id="modeTxt">to P25</small></button>
+  <button id="bMap">🗺 Map<small>GPS fixes</small></button>
+  <button id="bMore">☰ More<small>full detail</small></button>
+  <button id="bDesk" hidden>⌂ Desktop<small>leave full screen</small></button>
+</footer>
+<div id="hint"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const KIOSK = new URLSearchParams(location.search).has("kiosk");
+const LOCAL = ["127.0.0.1", "localhost", "::1"].includes(location.hostname);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const mmss = s => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+const hmm = s => { s = Math.round(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h ? h + "h " + String(m).padStart(2, "0") + "m" : m + "m " + String(s % 60).padStart(2, "0") + "s"; };
+const ago = t => { const s = Date.now() / 1000 - t; return s < 60 ? "just now" : s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; };
+async function api(p, body) {
+  const r = await fetch(p, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {cache: "no-store"});
+  return r.json();
+}
+let MODE = null, LIVE = null, TODAY = null, CC = null, SITES = null;
+
+function setStatus(cls, txt) { $("#status").className = "status " + cls; $("#statusTxt").textContent = txt; }
+setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false}); }, 1000);
+
+/* ---------- TRBO: one tile per repeater, a row per timeslot */
+function slotHTML(c, s) {
+  if (/control/i.test(c.label || "") && !s.active) return `<div class="sl none"><span class="tg">${c.keyed ? "control channel" : "–"}</span></div>`;
+  if (s.active) {
+    const name = s.tglabel || (s.tg != null ? (s.ctype === "private" ? "Private " : "TG ") + s.tg : "Voice");
+    const who = s.srclabel || (s.src ? "ID " + s.src : "");
+    return `<div class="sl ${s.emerg ? "emerg" : "act"}"><span class="ts">TS${s.slot}</span>
+      <span class="tg">${s.emerg ? "EMERGENCY · " : ""}${s.enc ? "🔒 " : ""}${esc(name)}${who ? " · " + esc(who) : ""}</span><span class="rt">${mmss(s.secs)}</span></div>`;
+  }
+  if (!s.cfg_tg && !s.cfg_label) return `<div class="sl none"><span class="ts">TS${s.slot}</span><span class="tg">–</span></div>`;
+  return `<div class="sl ${s.hang ? "hang" : ""}"><span class="ts">TS${s.slot}</span><span class="tg">${esc(s.cfg_label || "TG " + s.cfg_tg)}</span></div>`;
+}
+function renderTrbo() {
+  const L = LIVE; if (!L) return;
+  const chans = (L.channels || []).filter(c => c.mode !== "fm");
+  const util = {};
+  for (const r of (TODAY && TODAY.channels) || []) if (r.util != null) util[r.freq] = Math.max(util[r.freq] || 0, r.util);
+  $("#title").textContent = (L.site && L.site.name) || "No TRBO site chosen";
+  const n = chans.length, cols = n <= 2 ? 1 : n <= 6 ? 2 : 3;
+  $("#reps").style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  $("#reps").innerHTML = chans.map(c => {
+    const on = c.slots.some(s => s.active), u = util[c.freq];
+    return `<div class="rep ${on ? "on" : ""} ${c.monitored ? "" : "dim"}">
+      <div class="rn"><b>${esc(c.label || c.freq)}</b><span>${c.monitored ? (u != null ? Math.round(u * 100) + "% busy today" : (+c.freq).toFixed(4)) : "other window"}</span></div>
+      ${c.slots.map(s => slotHTML(c, s)).join("")}
+      ${u != null ? `<div class="bar" title="Share of monitored time with voice today"><i style="width:${Math.min(100, u * 100).toFixed(1)}%"></i></div>` : ""}</div>`;
+  }).join("") || `<div class="empty">No repeaters in this site. Tap More → Setup to add them.</div>`;
+  if (!L.enabled) setStatus("", "stopped");
+  else if (!L.running) setStatus("warn", "starting…");
+  else if (L.err) setStatus("bad", "problem");
+  else setStatus("ok", L.rotating ? "live · rotating windows" : "live");
+  const sp = L.speaker || {}; $("#bSpk").classList.toggle("on", !!sp.on); $("#spkTxt").textContent = sp.on ? (sp.mode === "selected" ? "on · chosen TGs" : "on") : "off";
+  const r = (L.recent || [])[0];
+  if (r) { $("#tLast").textContent = r.tglabel || (r.tg != null ? "TG " + r.tg : "Voice");
+           $("#tLastSub").textContent = [(r.srclabel || (r.src ? "ID " + r.src : "")), mmss(r.dur), ago(r.end)].filter(Boolean).join(" · "); }
+}
+function renderToday() {
+  const T = TODAY && TODAY.totals; if (!T) return;
+  $("#tCalls").textContent = T.calls.toLocaleString(); $("#tAir").textContent = hmm(T.air);
+  const top = (TODAY.tgs || [])[0];
+  $("#tTop").textContent = top ? (top.label || "TG " + top.tg) : "–";
+  $("#tTopSub").textContent = top ? `${top.calls} calls · ${hmm(top.air)}` : "";
+}
+
+/* ---------- P25: control channel health + talkgroups heard most recently */
+function renderP25() {
+  const d = CC; if (!d) return;
+  const sys = (d.systems || {})[d.active];
+  $("#title").textContent = sys ? sys.name : "No P25 system set up";
+  const rate = d.tsbk_per_s;
+  $("#ccRate").textContent = rate != null ? Math.round(rate) : "–";
+  if (!d.active) setStatus("", "no system");
+  else if (!d.op25 || !d.op25.running) setStatus("bad", "decoder stopped");
+  else if (rate > 3) setStatus("ok", "locked");
+  else setStatus("warn", "searching…");
+  const s = d.system || {};
+  $("#ccSys").textContent = [s.wacn && "WACN " + s.wacn, s.sysid && "SYS " + s.sysid].filter(Boolean).join(" · ") || "–";
+  $("#ccIds").textContent = s.nac ? "NAC " + s.nac : "";
+  const tgs = d.talkgroups || [];
+  $("#ccSeen").textContent = tgs.length + " talkgroups";
+  $("#ccSeenSub").textContent = (d.radios || []).length + " radios";
+  $("#p25tgs").innerHTML = tgs.slice(0, 6).map(t => `<div class="tgr ${t.emergency ? "emerg" : ""}">
+      ${t.emergency ? '<span class="badge">EMERG</span>' : ""}<b>${t.encrypted ? "🔒 " : ""}${esc(t.tag || "TG " + t.tgid)}</b>
+      <span>${t.last_rid ? "ID " + esc(t.last_rid) + " · " : ""}${esc(String(t.last || "").slice(-8))}</span></div>`).join("")
+    || `<div class="empty">No talkgroup activity yet.</div>`;
+}
+
+/* ---------- mode + buttons */
+function setMode(m) {
+  if (m === MODE) return; MODE = m;
+  $("#vTrbo").hidden = m !== "trbo"; $("#vP25").hidden = m !== "p25";
+  $("#modeTag").textContent = m === "trbo" ? "TRBO" : "P25";
+  $("#modeTxt").textContent = m === "trbo" ? "to P25" : "to TRBO";
+  $("#bSpk").hidden = $("#bMap").hidden = m !== "trbo";
+}
+async function poll() {
+  try {
+    const o = await api("/api/trbo/owner");
+    setMode(o.active ? "trbo" : "p25");
+    if (MODE === "trbo") { LIVE = await api("/api/trbo/live"); renderTrbo(); }
+    else { CC = await api("/api/cc"); renderP25(); }
+  } catch (e) { setStatus("bad", "no connection"); }
+  setTimeout(poll, MODE === "p25" ? 2000 : 1000);
+}
+async function pollToday() {
+  try { if (MODE === "trbo") { const d = new Date(); d.setHours(0, 0, 0, 0); TODAY = await api("/api/trbo/stats?from=" + d.getTime() / 1000); renderToday(); } } catch (e) {}
+  setTimeout(pollToday, 30000);
+}
+$("#bSpk").onclick = async () => { const on = !(LIVE && LIVE.speaker && LIVE.speaker.on); await api("/api/trbo/speaker", {on}); };
+$("#bMode").onclick = async () => {
+  if (MODE === "trbo") {
+    const c = await api("/api/cc");
+    if (!c.active) return alert("No P25 system is set up yet. Add one under More → full detail on the P25 page.");
+    if (!confirm("Switch the radio to P25?\nTRBO monitoring and logging pause until you switch back.")) return;
+    await api("/api/trbo/activate", {enabled: false});
+  } else {
+    SITES = await api("/api/trbo/sites");
+    if (!SITES.active) return alert("No TRBO site chosen yet. Pick one under More → full detail → Setup.");
+    if (!confirm("Switch the radio to TRBO monitoring?\nP25 decoding pauses until you switch back.")) return;
+    await api("/api/trbo/activate", {site: SITES.active, enabled: true});
+  }
+  setStatus("warn", "switching…");
+};
+const go = p => location.href = p + (p.includes("?") ? "&" : "?") + (KIOSK ? "kiosk=1" : "");
+$("#bMap").onclick = () => location.href = "/trbo" + (KIOSK ? "?kiosk=1" : "") + "#map";
+$("#bMore").onclick = () => location.href = (MODE === "trbo" ? "/trbo" : "/") + (KIOSK ? "?kiosk=1" : "");
+$("#bDesk").hidden = !(KIOSK && LOCAL);
+$("#bDesk").onclick = () => api("/api/kiosk/exit", {});
+api("/api/kiosk/info").then(i => {
+  const ip = (i.ips || [])[0];
+  $("#hint").innerHTML = `Full detail from any browser on the network: <b>http://${esc(i.host)}.local:8080/trbo</b>` + (ip ? `  or  <b>http://${esc(ip)}:8080/trbo</b>` : "");
+}).catch(() => {});
+poll(); setTimeout(pollToday, 1500);     // after the first poll has decided the mode
+</script>
+</body></html>

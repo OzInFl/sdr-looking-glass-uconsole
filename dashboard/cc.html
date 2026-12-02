@@ -581,4 +581,13 @@ setTab(TABS.some(t=>t[0]===TAB)?TAB:'system'); poll(); setInterval(poll,1000);
     setTimeout(()=>{e.target.disabled=false;e.target.textContent='Switch back to P25';chk();},4000);};
   chk();setInterval(chk,5000);})();
 </script>
+<!-- opened from the touchscreen kiosk (?kiosk=1): a big way back to the touch view, since a kiosk has no browser buttons -->
+<script>
+if (new URLSearchParams(location.search).has("kiosk")) {
+  const b = document.createElement("a"); b.href = "/touch?kiosk=1"; b.textContent = "\u25C0 Touch view";
+  b.style.cssText = "position:fixed;left:12px;bottom:12px;z-index:10001;padding:14px 22px;border-radius:14px;background:#ff7a1a;" +
+    "color:#1b0f05;font:800 18px system-ui,sans-serif;text-decoration:none;box-shadow:0 4px 16px #000a";
+  document.body.appendChild(b);
+}
+</script>
 </body></html>
