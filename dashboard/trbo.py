@@ -258,6 +258,8 @@ def active_site():
 def _devices():
     """RTL serials we may use: the Looking Glass dongle (SDR_ARGS) first, then the site's extra RTLs."""
     dev = H["dev"]
+    try: dongle_sync()                  # a swapped dongle gets its own correction, not the last one's
+    except Exception as e: RUN["err"] = "dongle check: %s" % e
     devs = [{"args": dev["args"], "ppm": float(dev.get("ppm", 0.0)), "lease": None}]
     site = active_site() or {}
     extra = [s for s in site.get("rtls") or [] if s and "rtl=%s" % s != dev["args"]]
@@ -289,30 +291,38 @@ def build_cfg():
     if ng == 0: raise RuntimeError("site has no DMR frequencies")
     if ng <= nd: assign = list(range(ng))
     else: assign = [(RUN["rot"] + i) % ng for i in range(nd)]
-    devices, chans, chmap = [], [], []
+    devices, chans, chmap, chhz = [], [], [], []
     for di, wi in enumerate(assign):
         w = wins[wi]; d = devs[di]
-        devices.append({"args": d["args"], "gains": site.get("gain") or "LNA:40", "name": "sdr%d" % di,
-                        "frequency": int(round(w["center"] * 1e6)), "offset": 0, "ppm": d["ppm"],
+        whole, rest = split_ppm(d["ppm"])    # driver: whole ppm; the remainder moves each channel's tuning
+        devices.append({"args": d["args"], "gains": op25_gains(site.get("gain")), "name": "sdr%d" % di,
+                        "frequency": int(round(w["center"] * 1e6)), "offset": 0, "ppm": whole,
                         "rate": int(w["rate"]), "usable_bw_pct": 0.85, "tunable": False})
         for f in w["freqs"]:
             i = len(chans)
             chans.append({"name": "trbo-%s" % f, "device": "sdr%d" % di, "demod_type": "fsk4",
                           "destination": "ws://0.0.0.0:%d" % (AUDIO_PORT0 + i), "excess_bw": 0.2,
                           "filter_type": "rrc", "if_rate": 24000, "plot": "", "symbol_rate": 4800,
-                          "frequency": int(round(float(f) * 1e6)), "enable_analog": "off",
+                          "frequency": int(round(float(f) * 1e6 * (1 - rest * 1e-6))), "enable_analog": "off",
                           "blacklist": "", "whitelist": "", "crypt_keys": ""})
             chmap.append(f)
+            chhz.append(chans[-1]["frequency"])
     with LOCK:
-        RUN.update(site=site["id"], wins=wins, assign=assign, chmap=chmap, started=time.time(), err=None)
+        RUN.update(site=site["id"], wins=wins, assign=assign, chmap=chmap, chhz=chhz, started=time.time(), err=None)
         if not RUN["rot_at"]: RUN["rot_at"] = time.time()
         SLOTS.clear(); CHS.clear(); _PDP.clear(); _TA.clear()
-        for i, f in enumerate(chmap): CHS[i] = {"freq": f, "last": 0, "frames": 0, "keyed_from": None, "last_key": 0, "cc_seen": collections.Counter()}
+        for i, f in enumerate(chmap): CHS[i] = {"freq": f, "last": 0, "frames": 0, "keyed_from": None, "last_key": 0, "cc_seen": collections.Counter(),
+                                         "gly": collections.deque(maxlen=4000), "lvl": collections.deque(maxlen=900), "ferr": None}
     path = os.path.join(H["tmp"], "op25_trbo.json")
     SLOTPICK.clear(); _write_masks({}, force=True)
     with open(path, "w") as fh:
         json.dump({"channels": chans, "devices": devices,
-                   "trunking": {"module": "tk_lgslot.py", "chans": [{"slot_file": slot_file()}]}}, fh, indent=1)
+                   "trunking": {"module": "tk_lgslot.py", "chans": [{"slot_file": slot_file()}]},
+                   # http terminal only for signal levels (polled by level_loop), on loopback
+                   "terminal": {"module": "terminal.py", "terminal_type": "http:127.0.0.1:%d" % TERM_PORT,
+                                "curses_plot_interval": 0.1, "http_plot_interval": 1.0,
+                                "http_plot_directory": "../www/images", "tuning_step_large": 1200,
+                                "tuning_step_small": 100, "default_channel": chans[0]["name"]}}, fh, indent=1)
     return path
 
 # ---- audio slot priority: OP25 gives one mono audio stream per repeater, so when both timeslots are
@@ -401,6 +411,8 @@ def feed(line):
         if sm:
             slot = int(sm.group(1)); cc = int(sm.group(2), 16); body = sm.group(3)
             _keyed(ch, c, t); c["cc_seen"][cc] += 1
+            gm = GLYRE.search(body)                 # bit errors fixed in the burst's slot type: link quality
+            if gm and "gly" in c: c["gly"].append((t, int(gm.group(1))))
             _slot_line(ch, slot, cc, body, t)
             return
         fm = FULLLC.match(rest)
@@ -794,6 +806,10 @@ def tick():
                     c.commit()
             if RUN.get("calibrating"):
                 pass                              # the calibration has the dongle; it restarts the decoder itself
+            elif CAL.get("auto_at") and now >= CAL["auto_at"] and running and not CAL["running"]:
+                CAL["auto_at"] = 0                # a new, uncalibrated dongle has run 2 minutes: calibrate it
+                CAL.update(state="running", running=True, msg="starting")
+                threading.Thread(target=calibrate, kwargs={"auto": True}, daemon=True).start()
             elif RUN["on"] and active() and now - RUN["started"] > 60 and now - max(RUN.get("last_line") or 0, RUN["started"]) > 45:
                 COUNTS["stall_restarts"] += 1
                 ERRORS.appendleft({"t": now, "err": "no decoder output for 45 s: restarted OP25", "line": ""})
@@ -813,15 +829,18 @@ def tick():
         except Exception as e:
             RUN["err"] = "tick: %s" % e
 
-# --------------------------------------------------------------------------------- frequency calibration
+# --------------------------------------------------------------------------------- frequency + gain calibration
 # Old RTL dongles (no TCXO) are tens of ppm off and drift a few ppm as they warm up; a DMR receiver more than
 # ~500 Hz off loses most bursts. Calibrate = pause the decoder, capture raw IQ next to a carrier that is always on
-# (a Capacity Max / P25 control channel, else NOAA weather radio), find where the dongle sees it, and store the
-# correction for this dongle. Tuned 200 kHz away from the carrier so the RTL's DC spike can't be mistaken for it.
-CAL = {"state": "idle", "msg": "", "results": [], "ppm": None, "t": 0, "running": False}
+# (a Capacity Max / P25 control channel, else NOAA weather radio), find where the dongle sees it, then step the
+# gain on that carrier and keep the setting with the best signal-to-noise. Captures are tuned 200 kHz away from
+# the carrier so the RTL's DC spike can't be mistaken for it. The correction is kept to 0.1 ppm: the RTL driver
+# only takes whole ppm, build_cfg() puts the remainder into each channel's tuning.
+CAL = {"state": "idle", "msg": "", "results": [], "gains": [], "ppm": None, "gain": None, "t": 0, "running": False}
 NOAA = [162.400, 162.425, 162.450, 162.475, 162.500, 162.525, 162.550]
 CAL_OFF = 200e3
 CAL_RATE = 1024000
+GAINS = [28.0, 33.8, 37.2, 40.2, 42.1, 44.5, 48.0]      # R820T steps worth trying (below 28 is too deaf)
 
 def cal_refs(extra=None):
     """Reference carriers to try, best first (MHz)."""
@@ -833,6 +852,8 @@ def cal_refs(extra=None):
     if extra: add(extra, "entered")
     site = active_site() or {}
     chans = site.get("channels") or []
+    # Capacity Max moves its control channel between the primary and the alternate: try both, the one that
+    # is carrying it right now measures steady and strong
     for c in chans:
         if re.search(r"control", c.get("label") or "", re.I) and not re.search(r"alt", c.get("label") or "", re.I):
             add(c["freq"], "%s control channel" % (site.get("name") or "site").split(" - ")[0])
@@ -845,45 +866,126 @@ def cal_refs(extra=None):
     for f in NOAA: add(f, "NOAA weather radio")
     return out
 
-def _measure(args, f_mhz, prior_ppm):
-    """One capture: returns {f, ppm, snr} or {f, err}. The dongle runs with -p 0, so ppm is its absolute error."""
+def op25_gains(g):
+    """multi_rx does int(gain): 'LNA:33.8' would crash it. Whole dB; the tuner snaps to its nearest step."""
+    out = []
+    for part in str(g or "LNA:40").split(","):
+        name, _, v = part.partition(":")
+        try: out.append("%s:%d" % (name.strip() or "LNA", int(round(float(v)))))
+        except ValueError: out.append(part.strip())
+    return ",".join(out) or "LNA:40"
+
+def _gain_of(site):
+    m = re.search(r"([\d.]+)", str((site or {}).get("gain") or ""))
+    return float(m.group(1)) if m else 40.0
+
+def _capture(args, fc, gain, secs):
+    """Raw IQ from the dongle with no correction applied -> (psd, freqs, clipped fraction)."""
     import numpy as np
-    ft = f_mhz * 1e6; fc = ft - CAL_OFF
     path = os.path.join(H.get("tmp") or "/tmp", "cal_iq.bin")
     m = re.search(r"rtl=(\S+)", args or ""); dev = m.group(1) if m else "0"
     try:
-        r = subprocess.run(["rtl_sdr", "-d", dev, "-f", str(int(fc)), "-s", str(CAL_RATE), "-g", "40",
-                            "-n", str(CAL_RATE * 4), path], capture_output=True, text=True, timeout=25)
-        raw = np.fromfile(path, dtype=np.uint8)
-    except Exception as e:
-        return {"f": f_mhz, "err": "capture failed: %s" % e}
+        r = subprocess.run(["rtl_sdr", "-d", dev, "-f", str(int(fc)), "-s", str(CAL_RATE), "-g", "%g" % gain,
+                            "-n", str(int(CAL_RATE * secs)), path], capture_output=True, text=True, timeout=25)
+        raw = np.fromfile(path, dtype=np.uint8) if os.path.exists(path) else np.zeros(0, np.uint8)
     finally:
         try: os.remove(path)
         except Exception: pass
-    if raw.size < CAL_RATE * 4:
-        return {"f": f_mhz, "err": "capture failed: %s" % ((r.stderr or "").strip().splitlines() or ["no samples"])[-1]}
+    if raw.size < CAL_RATE * secs:
+        raise RuntimeError("capture failed: %s" % (((r.stderr or "").strip().splitlines() or ["no samples"])[-1]))
+    clip = float(np.mean((raw == 0) | (raw == 255)))
     raw = raw.astype(np.float32) - 127.5
     iq = (raw[0::2] + 1j * raw[1::2])[CAL_RATE // 4:]              # skip the tuner settling
     n = 1 << 15; segs = len(iq) // n; win = np.hanning(n); psd = np.zeros(n)
     for k in range(segs):
         psd += np.abs(np.fft.fftshift(np.fft.fft(iq[k * n:(k + 1) * n] * win))) ** 2
-    freqs = np.fft.fftshift(np.fft.fftfreq(n, 1.0 / CAL_RATE)) + fc
-    # where the carrier should be if the dongle is off by prior_ppm (-p 0 capture: it shows up at ft*(1-ppm))
-    span = (25 if prior_ppm else 120) * 1e-6 * ft
-    exp = ft * (1 - (prior_ppm or 0) * 1e-6)
+    return psd, np.fft.fftshift(np.fft.fftfreq(n, 1.0 / CAL_RATE)) + fc, clip
+
+def _carrier(psd, freqs, fc, ft, center_ppm, span_ppm):
+    """Strongest ~10 kHz wide signal within span_ppm of where a dongle off by center_ppm shows ft
+    (with no correction it appears at ft*(1-ppm)). -> {ppm, snr} or {err}"""
+    import numpy as np
+    exp, span = ft * (1 - center_ppm * 1e-6), span_ppm * 1e-6 * ft
     sel = (freqs > exp - span) & (freqs < exp + span)
-    if sel.sum() < 10: return {"f": f_mhz, "err": "search window outside the capture"}
+    if sel.sum() < 10: return {"err": "search window outside the capture"}
     p, fr = psd[sel], freqs[sel]
-    k = max(1, int(10e3 / (CAL_RATE / n)))                          # strongest ~10 kHz wide region
+    k = max(1, int(10e3 / (freqs[1] - freqs[0])))
     peak = fr[int(np.argmax(np.convolve(p, np.ones(k), "same")))]
     far = (np.abs(freqs - peak) > 30e3) & (np.abs(freqs - fc) > 5e3) & (np.abs(freqs - fc) < CAL_RATE * 0.4)
     noise = float(np.median(psd[far])) if far.any() else float(np.median(psd))
     near = (freqs > peak - 7e3) & (freqs < peak + 7e3)
     pw = np.clip(psd[near] - noise, 0, None)
-    if pw.sum() <= 0: return {"f": f_mhz, "err": "no carrier"}
+    if pw.sum() <= 0: return {"err": "no carrier"}
     centroid = float((pw * freqs[near]).sum() / pw.sum())
     snr = 10 * np.log10(float(psd[(freqs > peak - 5e3) & (freqs < peak + 5e3)].mean()) / max(noise, 1e-9))
-    return {"f": f_mhz, "ppm": round(-(centroid - ft) / ft * 1e6, 1), "snr": round(snr, 1)}
+    return {"ppm": round(-(centroid - ft) / ft * 1e6, 2), "snr": round(snr, 1)}
+
+def _measure(args, f_mhz, prior_ppm, gain=40.0, secs=3):
+    """One capture: {f, ppm, snr, clip} or {f, err}. ppm = the dongle's absolute error (captured with -p 0)."""
+    ft = f_mhz * 1e6; fc = ft - CAL_OFF
+    try:
+        psd, freqs, clip = _capture(args, fc, gain, secs)
+    except Exception as e:
+        return {"f": f_mhz, "err": str(e)}
+    # first near the current correction (can't be fooled by a neighbour); if nothing is there the dongle may
+    # be a different one (TCXO ~0, old ones up to ~100): search wide around 0
+    r = _carrier(psd, freqs, fc, ft, prior_ppm, 25) if prior_ppm else {"snr": -99}
+    if r.get("snr", -99) < 10:
+        w = _carrier(psd, freqs, fc, ft, 0.0, 120)
+        if w.get("snr", -99) > r.get("snr", -99): r = w
+    r.update(f=f_mhz, clip=round(clip * 100, 2), gain=gain)
+    return r
+
+# ------------------------------------------------------------------ which dongle is plugged in
+# Two dongles can share a serial (most ship as 00000001), so a correction is stored per maker + model + serial.
+TCXO_RE = re.compile(r"smart|tcxo|blog|v3|v4|xtr", re.I)
+
+def dongle_id():
+    """'Maker Model SN serial' of the RTL in use, read from sysfs (works while the dongle is open)."""
+    want = None
+    m = re.search(r"rtl=(\S+)", H["dev"].get("args") or "")
+    if m and not m.group(1).isdigit(): want = m.group(1)
+    found = []
+    for d in sorted(os.listdir("/sys/bus/usb/devices")) if os.path.isdir("/sys/bus/usb/devices") else []:
+        p = os.path.join("/sys/bus/usb/devices", d)
+        try:
+            if open(os.path.join(p, "idVendor")).read().strip() != "0bda": continue
+            if open(os.path.join(p, "idProduct")).read().strip() not in ("2838", "2832"): continue
+        except Exception:
+            continue
+        rd = lambda f: (open(os.path.join(p, f)).read().strip() if os.path.exists(os.path.join(p, f)) else "")
+        found.append((rd("manufacturer"), rd("product"), rd("serial")))
+    if want: found = [f for f in found if f[2] == want] or found
+    if not found: return None
+    mk, pr, sn = found[0]
+    return " ".join(x for x in (mk, pr, "SN " + sn if sn else "") if x) or "RTL-SDR"
+
+def dongle_sync():
+    """Use the stored correction for the dongle that is plugged in. A dongle never seen before starts at 0
+    (the old one's correction would put it tens of kHz off) and, unless it is a TCXO model, is calibrated
+    automatically once it has run a couple of minutes."""
+    did = dongle_id()
+    if not did: return None
+    known = meta_get("dongle_ppm") or {}
+    last = meta_get("dongle_last")
+    dev = H["dev"]
+    if did in known:
+        dev["ppm"] = float(known[did])
+    elif not last:                     # first dongle ever seen here: it is the one SDR_PPM was set for
+        known[did] = float(dev.get("ppm") or 0.0); meta_set("dongle_ppm", known)
+    else:
+        dev["ppm"] = 0.0
+        known[did] = 0.0; meta_set("dongle_ppm", known)
+        if not TCXO_RE.search(did): CAL["auto_at"] = time.time() + 120
+        ERRORS.appendleft({"t": time.time(), "err": "new SDR %s: frequency correction reset to 0%s" % (
+            did, "" if TCXO_RE.search(did) else ", calibrating automatically in 2 minutes"), "line": ""})
+    if did != last: meta_set("dongle_last", did)
+    return did
+
+def split_ppm(ppm):
+    """The driver takes whole ppm; the rest goes into the channel tuning. -> (whole, remainder)"""
+    w = int(round(float(ppm or 0.0)))
+    return w, float(ppm or 0.0) - w
 
 def _save_ppm(ppm, ref):
     dev = H["dev"]
@@ -892,22 +994,22 @@ def _save_ppm(ppm, ref):
     try:          # the service's start-up setting, so P25 and the next start use it too (needs sudo -n; best effort)
         path = "/etc/default/sdr-looking-glass"
         txt = open(path).read() if os.path.exists(path) else ""
-        line = "SDR_PPM=%d" % ppm
+        line = "SDR_PPM=%g" % ppm
         txt = re.sub(r"(?m)^SDR_PPM=.*$", line, txt) if re.search(r"(?m)^SDR_PPM=", txt) else txt + ("" if txt.endswith("\n") or not txt else "\n") + line + "\n"
         saved = subprocess.run(["sudo", "-n", "tee", path], input=txt, capture_output=True, text=True, timeout=10).returncode == 0
     except Exception:
         pass
-    meta_set("ppm_cal", {"args": dev["args"], "ppm": ppm, "t": time.time(), "ref": ref, "in_env": saved})
+    did = dongle_id()
+    if did:
+        known = meta_get("dongle_ppm") or {}; known[did] = float(ppm); meta_set("dongle_ppm", known)
+    meta_set("ppm_cal", {"args": dev["args"], "dongle": did, "ppm": ppm, "t": time.time(), "ref": ref, "in_env": saved})
 
-def cal_apply_saved():
-    """At start: a calibration the settings file couldn't take (no sudo) still applies to the same dongle."""
-    c = meta_get("ppm_cal") or {}
-    if c and not c.get("in_env") and c.get("args") == H["dev"].get("args") and c.get("ppm") is not None:
-        H["dev"]["ppm"] = float(c["ppm"])
-
-def calibrate(extra=None):
+def calibrate(extra=None, auto=False):
     dev = H["dev"]; prior = float(dev.get("ppm") or 0.0)
-    CAL.update(state="running", msg="pausing the decoder", results=[], ppm=None, t=time.time(), running=True, prior=prior)
+    site = active_site()
+    g0 = _gain_of(site)
+    CAL.update(state="running", msg="pausing the decoder", results=[], gains=[], ppm=None, gain=None,
+               t=time.time(), running=True, prior=prior, auto=auto)
     RUN["calibrating"] = True
     good = []
     try:
@@ -915,10 +1017,11 @@ def calibrate(extra=None):
         time.sleep(1.5)
         if not rtl_present():
             CAL.update(state="error", msg="no RTL-SDR plugged in"); return
-        for i, ref in enumerate(cal_refs(extra)[:8]):
-            CAL["msg"] = "measuring %.4f MHz (%s)" % (ref["f"], ref["why"])
-            r = _measure(dev["args"], ref["f"], prior)
-            r["why"] = r.get("why") or ref["why"]
+        # 1. find a steady reference and the dongle's error, at the site's current gain
+        for ref in cal_refs(extra)[:8]:
+            CAL["msg"] = "finding a reference: %.4f MHz (%s)" % (ref["f"], ref["why"])
+            r = _measure(dev["args"], ref["f"], prior, g0)
+            r["why"] = ref["why"]
             if "ppm" in r and r["snr"] >= 10: good.append(r)
             elif "ppm" in r: r["weak"] = True
             CAL["results"].append(r)
@@ -926,19 +1029,39 @@ def calibrate(extra=None):
                                                     max(g["ppm"] for g in good) - min(g["ppm"] for g in good) <= 2):
                 break
             if good and len(CAL["results"]) - CAL["results"].index(good[-1]) > 2:
-                break                             # one usable reading and nothing better nearby: keep the pause short
-            if not good and i == 0 and not extra and "ppm" in r:   # nothing near the prior: widen the search
-                prior = 0.0
+                break                             # one usable reading and nothing better nearby: keep it short
         if not good:
             CAL.update(state="error", msg="no reference signal strong enough (antenna connected? try entering a "
                        "frequency that is always on the air)")
             return
-        best = sorted(good, key=lambda g: -g["snr"])
-        pp = sorted(g["ppm"] for g in good)
-        ppm = int(round(best[0]["ppm"] if best[0]["snr"] >= 18 else pp[len(pp) // 2]))
-        _save_ppm(ppm, best[0]["f"])
-        CAL.update(state="done", ppm=ppm, msg="correction %+d ppm (was %+g) from %.4f MHz, %.0f dB above noise"
-                   % (ppm, CAL["prior"], best[0]["f"], best[0]["snr"]))
+        ref = max(good, key=lambda g: g["snr"])
+        est = ref["ppm"]
+        # 2. gain: step through the tuner's gains on that carrier, then re-check the best two (a control channel
+        #    that hops to its alternate mid-sweep would otherwise look like a bad gain)
+        snr = {}; clips = {}; ppms = [g["ppm"] for g in good]
+        def at(g):
+            CAL["msg"] = "gain %g dB on %.4f MHz" % (g, ref["f"])
+            m = _measure(dev["args"], ref["f"], est, g, secs=2)
+            if "ppm" in m:
+                snr[g] = max(snr.get(g, -99), m["snr"]); clips[g] = max(clips.get(g, 0), m["clip"])
+                if m["snr"] >= 10 and m["clip"] < 0.5: ppms.append(m["ppm"])
+            CAL["gains"] = [{"gain": k, "snr": snr[k], "clip": clips[k]} for k in sorted(snr)]
+        for g in GAINS: at(g)
+        for g in sorted(snr, key=lambda k: -snr[k])[:2]: at(g)
+        ok = {g: s for g, s in snr.items() if clips.get(g, 0) < 0.5} or snr
+        gain = None
+        if ok:
+            top = max(ok.values())
+            gain = min(g for g, s in ok.items() if s >= top - 0.5)   # best signal; the lower gain on a near-tie
+        # 3. the correction: median of every clean reading, to 0.1 ppm
+        ppms.sort(); ppm = round(ppms[len(ppms) // 2], 1)
+        _save_ppm(ppm, ref["f"])
+        if gain is not None and site and abs(gain - g0) > 0.05:
+            site = dict(site); site["gain"] = "LNA:%d" % int(round(gain)); save_site(site)
+        CAL.update(state="done", ppm=ppm, gain=gain,
+                   msg="%scorrection %+.1f ppm (was %+.1f), gain %s dB (was %g): %.4f MHz %.0f dB above noise"
+                   % ("automatic: " if auto else "", ppm, CAL["prior"], ("%g" % gain) if gain is not None else "?", g0,
+                      ref["f"], snr.get(gain, ref["snr"]) if gain is not None else ref["snr"]))
         COUNTS["calibrations"] += 1
     except Exception as e:
         CAL.update(state="error", msg="calibration failed: %s" % e)
@@ -948,11 +1071,108 @@ def calibrate(extra=None):
         threading.Thread(target=H["op25_start"], daemon=True).start()
 
 def cal_status():
-    d = {k: CAL.get(k) for k in ("state", "msg", "results", "ppm", "t", "running")}
+    d = {k: CAL.get(k) for k in ("state", "msg", "results", "gains", "ppm", "gain", "t", "running")}
     d["current"] = float(H["dev"].get("ppm") or 0.0)
+    d["site_gain"] = _gain_of(active_site())
     d["last"] = meta_get("ppm_cal")
     d["refs"] = cal_refs()[:4]
+    try: d["dongle"] = dongle_id()
+    except Exception: d["dongle"] = None
     return d
+
+# --------------------------------------------------------------------------------- signal strength
+# OP25's demodulator has a channel power probe (the lg-rssi patch: get_level_db, dBFS of the channel-filtered
+# IF). multi_rx reports it per decoder through its http terminal; tk_lgslot lists the decoders for it.
+TERM_PORT = 8085
+GLYRE = re.compile(r"gly_errs=(\d+)")
+
+def _term(cmds, timeout=1.0):
+    import urllib.request
+    req = urllib.request.Request("http://127.0.0.1:%d/" % TERM_PORT, data=json.dumps(cmds).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "[]")
+
+def level_loop():
+    while True:
+        time.sleep(1.0)
+        if not RUN["on"] or RUN.get("calibrating") or time.time() - RUN["started"] < 6: continue
+        try:
+            resp = _term([{"command": "update", "arg1": 0, "arg2": 0}])
+        except Exception:
+            continue
+        cu = next((m for m in resp if isinstance(m, dict) and m.get("json_type") == "channel_update"), None)
+        if not cu: continue
+        now = time.time()
+        with LOCK:
+            hz = RUN.get("chhz") or []
+            for k in cu.get("channels") or []:
+                c = cu.get(str(k)) or {}
+                try: f = float(c.get("freq") or 0)
+                except (TypeError, ValueError): continue
+                idx = min(range(len(hz)), key=lambda i: abs(hz[i] - f)) if hz else None
+                if idx is None or abs(hz[idx] - f) > 3000 or idx not in CHS: continue
+                st = CHS[idx]
+                lv = c.get("level")
+                if lv is not None:
+                    st["lvl"].append((now, float(lv), now - st["last_key"] < 1.5))
+                if c.get("error") is not None: st["ferr"] = c.get("error")
+
+def signal(st, now):
+    """Per channel: level now (dBFS), how far above the idle floor it is when keyed, and burst quality."""
+    out = {}
+    lv = [x for x in st.get("lvl") or () if now - x[0] < 600]
+    if lv:
+        out["level"] = round(lv[-1][1], 1)
+        keyed = sorted(v for t, v, k in lv if k and now - t < 120)
+        idle = sorted(v for t, v, k in lv if not k)
+        if keyed: out["keyed_level"] = round(keyed[len(keyed) // 2], 1)
+        if keyed and len(idle) >= 5:
+            out["over_noise"] = round(keyed[len(keyed) // 2] - idle[len(idle) // 5], 1)
+    g = [e for t, e in st.get("gly") or () if now - t < 60]
+    if len(g) >= 20:
+        out["bursts"] = len(g)
+        out["clean"] = round(100.0 * sum(1 for e in g if e == 0) / len(g))
+        out["ber"] = round(100.0 * sum(g) / (20.0 * len(g)), 1)     # slot type is a 20-bit Golay word
+        out["grade"] = "strong" if out["clean"] >= 85 else "good" if out["clean"] >= 70 else "fair" if out["clean"] >= 50 else "weak"
+    g10 = [e for t, e in st.get("gly") or () if now - t < 10]     # fast version for aiming an antenna
+    if len(g10) >= 8:
+        out["clean10"] = round(100.0 * sum(1 for e in g10 if e == 0) / len(g10))
+        out["bursts10"] = len(g10)
+    if st.get("ferr") is not None: out["freq_err"] = st["ferr"]
+    return out
+
+_TODAY = {"t": 0, "key": None, "v": None}
+
+def today_totals(site_id, now):
+    """Calls / airtime / GPS fixes since midnight for the header and Touch View, refreshed every second:
+    finished calls from the database (cached 2 s) plus the calls on the air right now."""
+    mid = time.mktime(datetime.date.today().timetuple())
+    if _TODAY["key"] != (site_id, mid) or now - _TODAY["t"] > 2:
+        r = q("SELECT COUNT(*), COALESCE(SUM(dur),0) FROM calls WHERE site=? AND start>=?", (site_id, mid), one=True)
+        p = q("SELECT COUNT(*) FROM positions WHERE site=? AND ts>=?", (site_id, mid), one=True)
+        _TODAY.update(t=now, key=(site_id, mid), v=(r[0] or 0, float(r[1] or 0), p[0] or 0))
+    n, air, pos = _TODAY["v"]
+    on = [s["call"] for s in SLOTS.values() if s.get("call")]
+    return {"calls": n + len(on), "air": round(air + sum(max(0.0, now - c["start"]) for c in on), 1),
+            "positions": pos, "on_air": len(on)}
+
+STAT_TABLES = ("calls", "grants", "data_msgs", "positions", "coverage")
+
+def clear_stats(site_id=None):
+    """Delete logged traffic (calls, grants, data, GPS fixes, monitored time) for one site, or all when None.
+    Kept: sites, radio / talkgroup names, aliases, learned logical channels, calibration."""
+    n = 0
+    with DBL:
+        c = db()
+        for t in STAT_TABLES:
+            cur = c.execute("DELETE FROM %s WHERE site=?" % t, (site_id,)) if site_id else c.execute("DELETE FROM %s" % t)
+            n += max(cur.rowcount, 0)
+        c.commit()
+    if not site_id or site_id == RUN.get("site"):
+        with LOCK:
+            RECENT.clear(); GRANTS_R.clear(); DATA_R.clear(); _COV.clear(); COUNTS.clear(); UNK.clear(); ERRORS.clear()
+    return n
 
 # --------------------------------------------------------------------------------- live snapshot
 def live():
@@ -981,10 +1201,12 @@ def live():
                           "keyed": bool(st and now - st["last_key"] < 1.5),
                           "last": st["last"] if st else None,
                           "cc_seen": (st["cc_seen"].most_common(1)[0][0] if st and st["cc_seen"] else None),
+                          "signal": signal(st, now) if st else {},
                           "slots": slots})
         wins = RUN["wins"]
         return {"enabled": active(), "running": RUN["on"] and H["op25_running"](), "site": site, "err": RUN["err"],
                 "calibrating": bool(RUN.get("calibrating")), "ppm": float(H["dev"].get("ppm") or 0.0),
+                "today": today_totals((site or {}).get("id") or "", now) if site else None,
                 "windows": [dict(w, monitored=(i in RUN["assign"])) for i, w in enumerate(wins)],
                 "rotating": len(wins) > len(RUN["assign"]) if wins else False,
                 "next_rotate": (RUN["rot_at"] + float((site or {}).get("dwell") or 300) - now) if len(wins) > len(RUN["assign"]) else None,
@@ -1397,9 +1619,10 @@ def register(app, hooks):
     op25_stop, op25_running, dev, tmp, rid_alias, tg_tag."""
     from flask import request, jsonify, send_from_directory, Response
     H.update(hooks)
-    db(); seed_presets(); speaker_load(); boot_check(); cal_apply_saved()
+    db(); seed_presets(); speaker_load(); boot_check(); dongle_sync()
     threading.Thread(target=tick, daemon=True).start()
     threading.Thread(target=speaker_loop, daemon=True).start()
+    threading.Thread(target=level_loop, daemon=True).start()
 
     def restart():
         threading.Thread(target=H["op25_start"], daemon=True).start()
@@ -1416,6 +1639,36 @@ def register(app, hooks):
 
     @app.route("/api/trbo/live")
     def trbo_live(): return jsonify(live())
+
+    @app.route("/api/trbo/sdr", methods=["POST"])
+    def trbo_sdr():
+        """Set by hand: {ppm} = this dongle's correction, {gain} = the active site's RTL gain (dB). Restarts
+        the decoder."""
+        if CAL["running"]: return jsonify(dict(cal_status(), ok=False, err="calibration running"))
+        d = request.get_json(silent=True) or {}
+        try:
+            if d.get("ppm") not in (None, ""):
+                p = float(d["ppm"])
+                if not -200 <= p <= 200: raise ValueError("correction must be between -200 and +200 ppm")
+                _save_ppm(round(p, 1), "manual")
+            if d.get("gain") not in (None, ""):
+                g = float(d["gain"])
+                if not 0 <= g <= 50: raise ValueError("gain must be 0 to 50 dB")
+                site = active_site()
+                if site:
+                    site = dict(site); site["gain"] = "LNA:%d" % int(round(g)); save_site(site)
+        except (TypeError, ValueError) as e:
+            return jsonify(dict(cal_status(), ok=False, err=str(e)))
+        if active(): restart()
+        return jsonify(dict(cal_status(), ok=True))
+
+    @app.route("/api/trbo/clear", methods=["POST"])
+    def trbo_clear():
+        """{site: id} clears that site's logged traffic; {all: true} every site's."""
+        d = request.get_json(silent=True) or {}
+        if d.get("all"): return jsonify({"ok": True, "deleted": clear_stats(None)})
+        if not d.get("site"): return jsonify({"ok": False, "err": "no site given"}), 400
+        return jsonify({"ok": True, "deleted": clear_stats(d["site"])})
 
     @app.route("/api/trbo/calibrate", methods=["GET", "POST"])
     def trbo_calibrate():

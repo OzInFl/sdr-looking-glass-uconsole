@@ -33,7 +33,13 @@ class rx_ctl(object):
     def dump_tgids(self): pass
     def ui_command(self, cmd, data, msgq_id): pass
     def get_call_log(self): return json.dumps({"json_type": "call_log", "log": []})
-    def get_chan_status(self): return json.dumps({"json_type": "channel_update", "channels": []})
+    def get_chan_status(self):
+        # one entry per decoder so multi_rx's http terminal adds each one's signal level and frequency error
+        d = {"json_type": "channel_update", "channels": []}
+        for t, r in self.receivers.items():
+            d["channels"].append(str(t))
+            d[str(t)] = {"freq": r.frequency, "stream": "", "tgid": None, "tag": "", "srcaddr": 0, "srctag": ""}
+        return json.dumps(d)
 
     # ---- slot masks from TRBO Monitor
     def _watch(self):

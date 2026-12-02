@@ -76,7 +76,35 @@
   footer button:disabled{opacity:.4}
   #hint{font-size:12px;color:var(--muted);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 10px}
   #hint b{color:var(--text)}
-  @media (max-width:620px){main{grid-template-columns:1fr}.today{display:none}}
+  /* signal meter (antenna aiming) */
+  #vSig{grid-template-columns:1fr 214px}
+  .meter{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:10px 14px;display:flex;flex-direction:column;gap:6px;min-height:0}
+  .mtop{display:flex;align-items:baseline;gap:10px}
+  .mtop b{font-size:17px;font-weight:800;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mtop span{font-size:13px;color:var(--muted);white-space:nowrap}
+  .big{display:flex;align-items:center;gap:16px}
+  .big .lv{font-size:58px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1}
+  .big .lv small{font-size:18px;color:var(--muted);font-weight:700;margin-left:4px}
+  .big .gr{font-size:26px;font-weight:800;line-height:1.1}
+  .big .gr small{display:block;font-size:13px;color:var(--muted);font-weight:700}
+  .big .tr{font-size:34px;font-weight:800;margin-left:auto;min-width:40px;text-align:right}
+  .gauge{position:relative;height:22px;border-radius:11px;background:var(--panel-2);overflow:hidden}
+  .gauge i{position:absolute;left:0;top:0;bottom:0;border-radius:11px;transition:width .4s}
+  .gauge em{position:absolute;top:-2px;bottom:-2px;width:3px;background:var(--text);border-radius:2px}
+  .gscale{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:-3px}
+  .spark{flex:1;min-height:40px;display:flex;flex-direction:column}
+  .spark label{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);font-weight:700}
+  .spark svg{flex:1;width:100%;min-height:30px}
+  .chl{display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden}
+  .chb{display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:7px 10px;
+    color:var(--text);font:700 14px/1.2 inherit;text-align:left;cursor:pointer}
+  .chb.sel{border-color:var(--accent);background:var(--panel-2)}
+  .chb span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chb small{color:var(--muted);font-variant-numeric:tabular-nums}
+  .sbtn{display:flex;gap:6px}
+  .sbtn button{flex:1;border:1px solid var(--line);background:var(--panel-2);color:var(--text);border-radius:11px;padding:8px 4px;font:800 14px inherit;cursor:pointer}
+  .sbtn button.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+  @media (max-width:620px){main{grid-template-columns:1fr}.today{display:none}#vSig{grid-template-columns:1fr}.chl{display:none}}
 </style></head>
 <body>
 <header>
@@ -96,6 +124,23 @@
   </aside>
 </main>
 
+<main id="vSig" hidden>
+  <section class="meter">
+    <div class="mtop"><b id="sName">Signal</b><span id="sInfo"></span></div>
+    <div class="big"><div class="lv" id="sLv">–<small>dBFS</small></div>
+      <div class="gr" id="sGr">–<small id="sGrSub">decode quality</small></div><div class="tr" id="sTr"></div></div>
+    <div class="gauge"><i id="sBar"></i><em id="sPeak" hidden></em></div>
+    <div class="gscale"><span>−90 weak</span><span id="sBest"></span><span>−20 strong</span></div>
+    <div class="spark"><label>Level, last 3 minutes</label><svg id="sLvChart" preserveAspectRatio="none"></svg></div>
+    <div class="spark"><label>Clean decodes, last 3 minutes</label><svg id="sQChart" preserveAspectRatio="none"></svg></div>
+  </section>
+  <aside class="chl">
+    <div class="chl" id="sChans"></div>
+    <div class="sbtn"><button id="sTone">Tone</button><button id="sReset">Reset best</button></div>
+    <div class="sbtn"><button id="sClose">Done</button></div>
+  </aside>
+</main>
+
 <main id="vP25" hidden>
   <section class="tgl" id="p25tgs"></section>
   <aside class="today">
@@ -109,6 +154,7 @@
   <button id="bSpk"><span><svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="wave" d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/></svg>Speaker</span><small id="spkTxt">off</small></button>
   <button id="bMode"><span><svg viewBox="0 0 24 24"><path d="M4 8h14l-4-4M20 16H6l4 4"/></svg>Switch</span><small id="modeTxt">to P25</small></button>
   <button id="bMap"><span><svg viewBox="0 0 24 24"><path d="M12 21s-6-5.6-6-11a6 6 0 0 1 12 0c0 5.4-6 11-6 11z"/><circle cx="12" cy="10" r="2.2"/></svg>Map</span><small>GPS fixes</small></button>
+  <button id="bSig"><span><svg viewBox="0 0 24 24"><path d="M12 20v-8M8.5 8.5a5 5 0 0 1 7 0M5.5 5.5a9.2 9.2 0 0 1 13 0"/><circle cx="12" cy="11.5" r="1.3"/></svg>Signal</span><small>aim antenna</small></button>
   <button id="bMore"><span><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>More</span><small>full detail</small></button>
   <button id="bDesk" hidden><span><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7M6 9.5V20h12V9.5"/></svg>Desktop</span><small>leave full screen</small></button>
 </footer>
@@ -176,8 +222,10 @@ function renderTrbo() {
            $("#tLastSub").textContent = [(r.srclabel || (r.src ? "ID " + r.src : "")), mmss(r.dur), ago(r.end)].filter(Boolean).join(" · "); }
 }
 function renderToday() {
+  const N = LIVE && LIVE.today;     // calls / airtime every second, including calls on the air now
+  if (N) { $("#tCalls").textContent = N.calls.toLocaleString(); $("#tAir").textContent = hmm(N.air); }
   const T = TODAY && TODAY.totals; if (!T) return;
-  $("#tCalls").textContent = T.calls.toLocaleString(); $("#tAir").textContent = hmm(T.air);
+  if (!N) { $("#tCalls").textContent = T.calls.toLocaleString(); $("#tAir").textContent = hmm(T.air); }
   const top = (TODAY.tgs || [])[0];
   $("#tTop").textContent = top ? (top.label || "TG " + top.tg) : "–";
   $("#tTopSub").textContent = top ? `${top.calls} calls · ${hmm(top.air)}` : "";
@@ -214,12 +262,87 @@ function renderP25() {
 /* ---------- mode + buttons */
 function setMode(m) {
   if (m === MODE) return; MODE = m;
-  $("#vTrbo").hidden = m !== "trbo"; $("#vP25").hidden = m !== "p25";
+  if (m !== "trbo") SIG.open = false;
+  showViews();
   $("#modeTag").textContent = m === "trbo" ? "TRBO" : "P25";
   $("#modeTxt").textContent = m === "trbo" ? "to P25" : "to TRBO";
-  $("#bSpk").hidden = $("#bMap").hidden = m !== "trbo";
+  $("#bSpk").hidden = $("#bMap").hidden = $("#bSig").hidden = m !== "trbo";
   hint();
 }
+function showViews() {
+  $("#vTrbo").hidden = MODE !== "trbo" || SIG.open; $("#vSig").hidden = !(MODE === "trbo" && SIG.open);
+  $("#vP25").hidden = MODE !== "p25"; $("#bSig").classList.toggle("on", SIG.open);
+}
+
+/* ---------- Signal meter: for aiming / placing the antenna. Level (dBFS, OP25's channel power probe) reacts in
+   about a second; "clean decodes" (bursts with no bit errors, last 10 s) is the real test of a usable signal. */
+const SIG = {open: false, ch: null, hist: {}, best: {}, tone: false, ac: null, osc: null, gain: null};
+const LMIN = -90, LMAX = -20;
+const gradeOf = c => c == null ? null : c >= 85 ? ["strong", "var(--ok)"] : c >= 70 ? ["good", "var(--ok)"] : c >= 50 ? ["fair", "var(--warn)"] : ["weak", "var(--bad)"];
+function sigUpdate() {               // every poll, open or not, so the history is there when the meter opens
+  const now = Date.now() / 1000;
+  for (const c of (LIVE && LIVE.channels) || []) {
+    const s = c.signal || {}, h = SIG.hist[c.freq] = SIG.hist[c.freq] || [];
+    if (s.level != null) h.push({t: now, lv: s.level, q: s.clean10 ?? s.clean ?? null, k: c.keyed});
+    while (h.length && now - h[0].t > 180) h.shift();
+    if (s.level != null && c.keyed && (SIG.best[c.freq] == null || s.level > SIG.best[c.freq].lv))
+      SIG.best[c.freq] = {lv: s.level, t: now};
+  }
+  if (SIG.open) renderSig();
+}
+function autoChannel() {             // the busiest decoder: normally the control channel, always transmitting
+  let best = null, n = -1;
+  for (const c of (LIVE && LIVE.channels) || []) { const b = (c.signal || {}).bursts || 0; if (b > n) { n = b; best = c.freq; } }
+  return best;
+}
+function chart(svg, pts, lo, hi, col) {
+  const w = svg.clientWidth || 400, h = svg.clientHeight || 40, now = Date.now() / 1000;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  const xy = pts.filter(p => p.v != null).map(p => [w - (now - p.t) / 180 * w, h - 2 - (Math.min(hi, Math.max(lo, p.v)) - lo) / (hi - lo) * (h - 4)]);
+  svg.innerHTML = `<line x1="0" x2="${w}" y1="${h - 1}" y2="${h - 1}" stroke="var(--line)"/>` +
+    (xy.length > 1 ? `<polyline fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round" points="${xy.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ")}"/>` : "");
+}
+function renderSig() {
+  const chans = ((LIVE && LIVE.channels) || []).filter(c => c.monitored && c.mode !== "fm");
+  if (!SIG.ch || !chans.some(c => c.freq === SIG.ch)) SIG.ch = autoChannel() || (chans[0] || {}).freq;
+  const c = chans.find(x => x.freq === SIG.ch) || {}, s = c.signal || {}, h = SIG.hist[SIG.ch] || [];
+  $("#sName").textContent = c.label || "No channel";
+  $("#sInfo").textContent = c.freq ? (+c.freq).toFixed(4) + " MHz" + (s.freq_err != null ? " · " + (s.freq_err > 0 ? "+" : "") + s.freq_err + " Hz" : "") : "";
+  const lv = s.level, q = s.clean10 ?? s.clean, g = gradeOf(q);
+  $("#sLv").innerHTML = (lv != null ? Math.round(lv) : "–") + "<small>dBFS</small>";
+  $("#sGr").innerHTML = (g ? `<span style="color:${g[1]}">${g[0]}</span>` : "–") +
+    `<small>${q != null ? q + "% clean decodes" : c.keyed ? "measuring…" : "not transmitting"}</small>`;
+  const pct = v => Math.max(0, Math.min(100, (v - LMIN) / (LMAX - LMIN) * 100));
+  $("#sBar").style.width = (lv != null ? pct(lv) : 0) + "%";
+  $("#sBar").style.background = g ? g[1] : "var(--off)";
+  const b = SIG.best[SIG.ch];
+  $("#sPeak").hidden = !b; if (b) $("#sPeak").style.left = "calc(" + pct(b.lv) + "% - 1px)";
+  $("#sBest").textContent = b ? "best " + Math.round(b.lv) + " dBFS, " + ago(b.t) : "";
+  // better or worse: last 3 s against the 10 s before that (needs a 2 dB change to count)
+  const now = Date.now() / 1000, avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+  const a = avg(h.filter(p => now - p.t < 3).map(p => p.lv)), z = avg(h.filter(p => now - p.t >= 3 && now - p.t < 13).map(p => p.lv));
+  const d = a != null && z != null ? a - z : 0;
+  $("#sTr").innerHTML = d >= 2 ? '<span style="color:var(--ok)">▲</span>' : d <= -2 ? '<span style="color:var(--bad)">▼</span>' : "";
+  chart($("#sLvChart"), h.map(p => ({t: p.t, v: p.lv})), LMIN, LMAX, "var(--accent)");
+  chart($("#sQChart"), h.map(p => ({t: p.t, v: p.q})), 0, 100, "var(--ok)");
+  $("#sChans").innerHTML = chans.map(x => { const xs = x.signal || {}, xg = gradeOf(xs.clean10 ?? xs.clean);
+    return `<button class="chb ${x.freq === SIG.ch ? "sel" : ""}" data-f="${x.freq}"><i style="width:9px;height:9px;border-radius:50%;background:${xg ? xg[1] : "var(--off)"}"></i>` +
+      `<span>${esc(x.label || x.freq)}</span><small>${xs.level != null ? Math.round(xs.level) : "–"}</small></button>`; }).join("");
+  document.querySelectorAll(".chb").forEach(el => el.onclick = () => { SIG.ch = el.dataset.f; renderSig(); });
+  tone(lv);
+}
+function tone(lv) {                  // pitch follows the level: aim by ear while holding the antenna
+  if (!SIG.tone || lv == null) { if (SIG.gain) SIG.gain.gain.value = 0; return; }
+  if (!SIG.ac) { SIG.ac = new AudioContext(); SIG.osc = SIG.ac.createOscillator(); SIG.gain = SIG.ac.createGain();
+    SIG.osc.type = "sine"; SIG.osc.connect(SIG.gain).connect(SIG.ac.destination); SIG.osc.start(); }
+  const x = Math.max(0, Math.min(1, (lv - LMIN) / (LMAX - LMIN)));
+  SIG.osc.frequency.setTargetAtTime(220 * Math.pow(2, x * 3), SIG.ac.currentTime, 0.15);   // 220 Hz .. 1760 Hz
+  SIG.gain.gain.setTargetAtTime(0.12, SIG.ac.currentTime, 0.05);
+}
+$("#bSig").onclick = () => { SIG.open = !SIG.open; if (!SIG.open) { SIG.tone = false; tone(null); $("#sTone").classList.remove("on"); } showViews(); if (SIG.open) renderSig(); };
+$("#sClose").onclick = () => { SIG.open = false; SIG.tone = false; tone(null); $("#sTone").classList.remove("on"); showViews(); };
+$("#sReset").onclick = () => { delete SIG.best[SIG.ch]; renderSig(); };
+$("#sTone").onclick = () => { SIG.tone = !SIG.tone; $("#sTone").classList.toggle("on", SIG.tone); if (SIG.ac) SIG.ac.resume(); tone(SIG.tone ? ((LIVE.channels.find(c => c.freq === SIG.ch) || {}).signal || {}).level : null); };
 let INFO = null;
 function hint() {
   if (!INFO) return; const ip = (INFO.ips || [])[0], path = MODE === "p25" ? "/" : "/trbo";
@@ -229,14 +352,14 @@ async function poll() {
   try {
     const o = await api("/api/trbo/owner");
     setMode(o.active ? "trbo" : "p25");
-    if (MODE === "trbo") { LIVE = await api("/api/trbo/live"); renderTrbo(); }
+    if (MODE === "trbo") { LIVE = await api("/api/trbo/live"); renderTrbo(); renderToday(); sigUpdate(); }
     else { CC = await api("/api/cc"); renderP25(); }
   } catch (e) { setStatus("bad", "no connection"); }
   setTimeout(poll, MODE === "p25" ? 2000 : 1000);
 }
 async function pollToday() {
   try { if (MODE === "trbo") { const d = new Date(); d.setHours(0, 0, 0, 0); TODAY = await api("/api/trbo/stats?from=" + d.getTime() / 1000); renderToday(); } } catch (e) {}
-  setTimeout(pollToday, 30000);
+  setTimeout(pollToday, 10000);
 }
 $("#bSpk").onclick = async () => { const on = !(LIVE && LIVE.speaker && LIVE.speaker.on); await api("/api/trbo/speaker", {on}); };
 $("#bMode").onclick = async () => {
@@ -259,6 +382,7 @@ $("#bMore").onclick = () => location.href = (MODE === "trbo" ? "/trbo" : "/") + 
 $("#bDesk").hidden = !(KIOSK && LOCAL);
 $("#bDesk").onclick = () => api("/api/kiosk/exit", {});
 api("/api/kiosk/info").then(i => { INFO = i; hint(); }).catch(() => {});
+if (location.hash === "#signal") SIG.open = true;      // /touch#signal opens straight on the meter
 poll(); setTimeout(pollToday, 1500);     // after the first poll has decided the mode
 </script>
 </body></html>
