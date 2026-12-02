@@ -290,6 +290,7 @@
           <div class="small muted">Off: a reboot puts the radio back on P25 (a restart of the service alone keeps monitoring). On: for a unit that only monitors TRBO.</div></div></div>
       <div class="panel" id="calPanel"><div class="phead"><span>SDR calibration</span><span class="r small muted" id="calNow"></span></div>
         <div class="pbody">
+          <div id="calGuide"></div>
           <div class="small" id="calDongle" style="margin-bottom:4px"></div>
           <div class="small" style="margin:2px 0 4px">Live signal <span class="muted">(level when keyed · clean decodes, last 10 s · last 3 min). Move the antenna and watch the control channel.</span></div>
           <div id="sigRows" style="margin-bottom:8px"></div>
@@ -707,7 +708,7 @@ function renderCounters(){if(!LIVE)return;const c=LIVE.counts||{};
 let SITES=[], ED=null, RTLS=[];
 async function loadSites(){
   const d=await api('/api/trbo/sites');SITES=d.sites;
-  try{RTLS=(await api('/api/trbo/rtls')).rtls||[];}catch(e){RTLS=[];}
+  try{const rr=await api('/api/trbo/rtls');RTLS=rr.rtls||[];MAINSN=rr.main||null;}catch(e){RTLS=[];}
   $('#siteList').innerHTML=SITES.map(s=>'<div class="sitecard'+(s.id===d.active?' act':'')+'"><div style="flex:1"><div class="n">'+esc(s.name)+'</div><div class="small muted">'+s.channels.length+' channels · '+(d.plans[s.id]||[]).length+' capture window(s) · '+esc(s.kind)+(s.id===d.active?(d.enabled?' · <b class="stat-ok">monitoring</b>':' · selected'):'')+'</div></div>'+
     '<button class="sm" data-ed="'+s.id+'">Edit</button><button class="sm go" data-run="'+s.id+'">Monitor</button></div>').join('')||'<div class="empty">No sites.</div>';
   $$('[data-ed]').forEach(b=>b.onclick=()=>edit(SITES.find(s=>s.id===b.dataset.ed)));
@@ -719,7 +720,7 @@ async function loadSites(){
   const fs=$('#cFreq');const cur=fs.value;const act=SITES.find(s=>s.id===d.active);
   fs.innerHTML='<option value="">all channels</option>'+(act?act.channels.map(c=>'<option>'+c.freq+'</option>').join(''):'');fs.value=cur;
 }
-let CALT=null,CALRUN=false;
+let CALT=null,CALRUN=false,MAINSN=null;
 const sppm=p=>(p>0?'+':p<0?'−':'')+Math.abs(Math.round(p*10)/10)+' ppm';
 async function calLoad(){
   let c;try{c=await api('/api/trbo/calibrate');}catch(e){return;}
@@ -727,8 +728,28 @@ async function calLoad(){
 }
 function renderCal(c){
   $('#calNow').textContent=sppm(c.current||0)+' · gain '+c.site_gain+' dB';
-  $('#calDongle').innerHTML=c.dongle?'SDR: <b>'+esc(c.dongle)+'</b>':'<span class="stat-bad">No RTL-SDR plugged in</span>';
-  const run=!!c.running;$('#calBtn').disabled=run;$('#calBtn').textContent=run?'Calibrating…':'Calibrate';
+  const ds=c.dongles||[];
+  $('#calDongle').innerHTML=ds.length?ds.map(d=>'<div>'+(d.main?'Main SDR':d.in_site?'Second SDR':'<span class="muted">Spare SDR (tick it under the site’s extra dongles to use it)</span>')+
+      ': <b>'+esc(d.id)+'</b> <span class="muted">'+(d.ppm!=null?sppm(d.ppm):'not calibrated')+'</span></div>').join(''):
+    '<span class="stat-bad">No RTL-SDR plugged in</span>';
+  // guided fixes: two dongles with one serial (step 1 button, step 2 replug, step 3 automatic calibration),
+  // or a second dongle the site expects that isn't plugged in
+  let gd='';
+  if(c.replug)gd='<div class="warnbox"><b>Step 2 of 3: unplug the '+esc(c.replug.name)+' and plug it back in.</b><br>'+
+    'Same USB port or hub is fine. Its new serial ('+esc(c.replug.new)+') only shows after it is replugged. '+
+    'Waiting for it… then it calibrates by itself (step 3).</div>';
+  else if((c.dupes||[]).length){const d=c.dupes[0];
+    gd='<div class="warnbox"><b>Two SDRs report the same serial number ('+esc(d.serial)+')</b>: '+d.ids.map(esc).join(' and ')+'. '+
+      'The station can’t tell them apart, so it may calibrate or use the wrong one. Fix it once:'+
+      '<ol style="margin:6px 0 6px 18px;padding:0"><li>Press the button below: it writes a new serial into the '+esc(c.fix_target||'second SDR')+' (monitoring pauses a few seconds).</li>'+
+      '<li>Unplug that SDR and plug it back in when asked.</li><li>Calibration then runs by itself.</li></ol>'+
+      '<button class="sm go" id="serBtn">Step 1: give the '+esc(c.fix_target||'second SDR')+' its own serial</button></div>';}
+  if((c.missing||[]).length&&!c.replug)gd+='<div class="warnbox">This site expects a second SDR (serial '+c.missing.map(esc).join(', ')+') but it isn’t plugged in. '+
+    'Check the USB hub and its power. Until it is back, one SDR covers the site by rotating.</div>';
+  $('#calGuide').innerHTML=gd;
+  if($('#serBtn'))$('#serBtn').onclick=async()=>{$('#serBtn').disabled=true;$('#serBtn').textContent='Writing…';
+    const r=await api('/api/trbo/sdr_serial',{});renderCal(r);if(!r.ok)$('#calMsg').innerHTML='<b class="stat-bad">Not changed:</b> '+esc(r.err||'error');};
+  const run=!!c.running;$('#calBtn').disabled=run||!!c.replug;$('#calBtn').textContent=run?'Calibrating…':'Calibrate';
   const refs=(c.refs||[]).map(r=>r.f.toFixed(4)+' ('+esc(r.why)+')');
   let m='';
   if(run)m='<b>'+esc(c.msg||'working')+'…</b>';
@@ -753,7 +774,8 @@ function renderCal(c){
      r.weak?'<td class="r muted"'+nw+'>no usable signal</td><td class="r muted"'+nw+'>'+r.snr+' dB</td>':
      '<td class="r mono"'+nw+'>'+sppm(r.ppm)+'</td><td class="r"'+nw+'>'+r.snr+' dB</td>')+'</tr>').join('');
   if(CALRUN&&!run)loadSites();   // finished: the site gain may have changed
-  CALRUN=run;clearTimeout(CALT);if(run)CALT=setTimeout(calLoad,1000);
+  CALRUN=run;clearTimeout(CALT);if(run||c.replug)CALT=setTimeout(calLoad,run?1000:1500);
+  else if(view==='setup')CALT=setTimeout(calLoad,10000);    // notice a dongle plugged in / unplugged
 }
 $('#sdrSave').onclick=async()=>{
   const r=await api('/api/trbo/sdr',{ppm:$('#sdrPpm').value,gain:$('#sdrGain').value});
@@ -770,7 +792,7 @@ function edit(s){
   $('#edTitle').textContent=ED.id?'Edit site':'New site';
   $('#sName').value=ED.name||'';$('#sKind').value=ED.kind||'conventional';$('#sRate').value=String(ED.rate||1920000);
   $('#sGain').value=ED.gain||'LNA:40';$('#sDwell').value=ED.dwell||300;$('#sNotes').textContent=ED.notes||'';
-  const extra=RTLS.filter(r=>!r.aio);
+  const extra=RTLS.filter(r=>!r.aio&&r.serial!==MAINSN);   // the main dongle is not an extra
   $('#rtlList').innerHTML=extra.length?extra.map(r=>'<label style="margin-right:12px"><input type="checkbox" data-rtl="'+esc(r.serial)+'"'+((ED.rtls||[]).includes(r.serial)?' checked':'')+'> '+esc(r.maker+' '+r.product)+' SN '+esc(r.serial)+(r.holder?' <span class="muted">(in use by '+esc(r.holder)+')</span>':'')+'</label>').join(''):
     '<span class="muted">Only the AIO RTL is connected. Plug in a second RTL-SDR to cover a second capture window continuously.</span>';
   drawChRows();drawPlan();drawLpcn();

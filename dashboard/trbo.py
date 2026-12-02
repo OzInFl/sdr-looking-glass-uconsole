@@ -268,7 +268,9 @@ def _devices():
             sys.path.insert(0, "/opt/clockwork-orange/lib"); import co_radio
             for sn in extra:
                 ls, why = co_radio.lease("TRBO Monitor", allow_borrow=False, prefer=sn)
-                if ls and ls.serial == sn: devs.append({"args": "rtl=%s" % sn, "ppm": 0.0, "lease": ls})
+                if ls and ls.serial == sn:
+                    known = meta_get("dongle_ppm") or {}
+                    devs.append({"args": "rtl=%s" % sn, "ppm": float(known.get(dongle_id(sn) or "", 0.0)), "lease": ls})
                 elif ls: ls.release()
         except Exception as e:
             RUN["err"] = "extra RTL: %s" % e
@@ -804,6 +806,8 @@ def tick():
                     c.executemany("INSERT INTO coverage(site,freq,minute,mon,keyed,data) VALUES(?,?,?,?,?,?) "
                                   "ON CONFLICT(site,freq,minute) DO UPDATE SET mon=mon+excluded.mon, keyed=keyed+excluded.keyed, data=data+excluded.data", rows)
                     c.commit()
+            if CAL.get("state") == "replug" and not RUN.get("calibrating"):
+                replug_check()                    # guided serial fix: waiting for the user to replug the dongle
             if RUN.get("calibrating"):
                 pass                              # the calibration has the dongle; it restarts the decoder itself
             elif CAL.get("auto_at") and now >= CAL["auto_at"] and running and not CAL["running"]:
@@ -845,10 +849,10 @@ GAINS = [28.0, 33.8, 37.2, 40.2, 42.1, 44.5, 48.0]      # R820T steps worth tryi
 def cal_refs(extra=None):
     """Reference carriers to try, best first (MHz)."""
     out = []
-    def add(f, why):
+    def add(f, why, own=False):
         try: f = round(float(f), 5)
         except (TypeError, ValueError): return
-        if 25 < f < 1750 and all(abs(f - r["f"]) > 0.001 for r in out): out.append({"f": f, "why": why})
+        if 25 < f < 1750 and all(abs(f - r["f"]) > 0.001 for r in out): out.append({"f": f, "why": why, "site": own})
     if extra: add(extra, "entered")
     site = active_site() or {}
     chans = site.get("channels") or []
@@ -856,9 +860,9 @@ def cal_refs(extra=None):
     # is carrying it right now measures steady and strong
     for c in chans:
         if re.search(r"control", c.get("label") or "", re.I) and not re.search(r"alt", c.get("label") or "", re.I):
-            add(c["freq"], "%s control channel" % (site.get("name") or "site").split(" - ")[0])
+            add(c["freq"], "%s control channel" % (site.get("name") or "site").split(" - ")[0], True)
     for c in chans:
-        if re.search(r"control", c.get("label") or "", re.I): add(c["freq"], "alternate control channel")
+        if re.search(r"control", c.get("label") or "", re.I): add(c["freq"], "alternate control channel", True)
     try:
         for f in H.get("p25_ccs", lambda: [])(): add(f, "P25 control channel")
     except Exception:
@@ -883,7 +887,7 @@ def _capture(args, fc, gain, secs):
     """Raw IQ from the dongle with no correction applied -> (psd, freqs, clipped fraction)."""
     import numpy as np
     path = os.path.join(H.get("tmp") or "/tmp", "cal_iq.bin")
-    m = re.search(r"rtl=(\S+)", args or ""); dev = m.group(1) if m else "0"
+    dev = _rtl_index(args)
     try:
         r = subprocess.run(["rtl_sdr", "-d", dev, "-f", str(int(fc)), "-s", str(CAL_RATE), "-g", "%g" % gain,
                             "-n", str(int(CAL_RATE * secs)), path], capture_output=True, text=True, timeout=25)
@@ -900,6 +904,20 @@ def _capture(args, fc, gain, secs):
     for k in range(segs):
         psd += np.abs(np.fft.fftshift(np.fft.fft(iq[k * n:(k + 1) * n] * win))) ** 2
     return psd, np.fft.fftshift(np.fft.fftfreq(n, 1.0 / CAL_RATE)) + fc, clip
+
+def _rtl_index(args):
+    """rtl_sdr -d wants an index; a serial like 00000001 would be read as index 1 (whatever dongle that is),
+    so look the serial up in librtlsdr the way OP25/gr-osmosdr does."""
+    sn = _arg_serial(args)
+    if not sn:
+        m = re.search(r"rtl=(\d+)", args or ""); return m.group(1) if m else "0"
+    try:
+        import ctypes
+        i = ctypes.CDLL("librtlsdr.so.0").rtlsdr_get_index_by_serial(sn.encode())
+        if i >= 0: return str(i)
+    except Exception:
+        pass
+    raise RuntimeError("RTL-SDR with serial %s not found" % sn)
 
 def _carrier(psd, freqs, fc, ft, center_ppm, span_ppm):
     """Strongest ~10 kHz wide signal within span_ppm of where a dongle off by center_ppm shows ft
@@ -940,25 +958,44 @@ def _measure(args, f_mhz, prior_ppm, gain=40.0, secs=3):
 # Two dongles can share a serial (most ship as 00000001), so a correction is stored per maker + model + serial.
 TCXO_RE = re.compile(r"smart|tcxo|blog|v3|v4|xtr", re.I)
 
-def dongle_id():
-    """'Maker Model SN serial' of the RTL in use, read from sysfs (works while the dongle is open)."""
-    want = None
-    m = re.search(r"rtl=(\S+)", H["dev"].get("args") or "")
-    if m and not m.group(1).isdigit(): want = m.group(1)
-    found = []
-    for d in sorted(os.listdir("/sys/bus/usb/devices")) if os.path.isdir("/sys/bus/usb/devices") else []:
-        p = os.path.join("/sys/bus/usb/devices", d)
+def _arg_serial(args):
+    """rtl=<serial> -> serial; rtl=0 / rtl=1 (a device index) -> None."""
+    m = re.search(r"rtl=(\S+)", args or "")
+    return m.group(1) if m and not (m.group(1).isdigit() and len(m.group(1)) < 3) else None
+
+def all_dongles():
+    """[(id 'Maker Model SN serial', serial)] for every RTL on USB, from sysfs (works while they are open)."""
+    out = []
+    base = "/sys/bus/usb/devices"
+    for d in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        p = os.path.join(base, d)
         try:
             if open(os.path.join(p, "idVendor")).read().strip() != "0bda": continue
             if open(os.path.join(p, "idProduct")).read().strip() not in ("2838", "2832"): continue
         except Exception:
             continue
         rd = lambda f: (open(os.path.join(p, f)).read().strip() if os.path.exists(os.path.join(p, f)) else "")
-        found.append((rd("manufacturer"), rd("product"), rd("serial")))
-    if want: found = [f for f in found if f[2] == want] or found
-    if not found: return None
-    mk, pr, sn = found[0]
-    return " ".join(x for x in (mk, pr, "SN " + sn if sn else "") if x) or "RTL-SDR"
+        mk, pr, sn = rd("manufacturer"), rd("product"), rd("serial")
+        out.append((" ".join(x for x in (mk, pr, "SN " + sn if sn else "") if x) or "RTL-SDR", sn))
+    return out
+
+def dongle_id(serial=None):
+    """Id of the RTL with that serial, or of the one in use (SDR_ARGS serial; with rtl=<index>, the first)."""
+    ds = all_dongles()
+    if serial: return next((i for i, s in ds if s == serial), None)
+    want = _arg_serial(H["dev"].get("args"))
+    if want: return next((i for i, s in ds if s == want), None) or (ds[0][0] if ds else None)
+    # rtl=<index>: librtlsdr's device order isn't sysfs order, so ask it which dongle that index is
+    m = re.search(r"rtl=(\d+)", H["dev"].get("args") or "rtl=0")
+    try:
+        import ctypes
+        lib = ctypes.CDLL("librtlsdr.so.0"); a, b, c = (ctypes.create_string_buffer(256) for _ in range(3))
+        if lib.rtlsdr_get_device_usb_strings(int(m.group(1)) if m else 0, a, b, c) == 0:
+            mk, pr, sn = (x.value.decode(errors="replace") for x in (a, b, c))
+            return " ".join(x for x in (mk, pr, "SN " + sn if sn else "") if x) or "RTL-SDR"
+    except Exception:
+        pass
+    return ds[0][0] if ds else None
 
 def dongle_sync():
     """Use the stored correction for the dongle that is plugged in. A dongle never seen before starts at 0
@@ -1017,11 +1054,16 @@ def calibrate(extra=None, auto=False):
         time.sleep(1.5)
         if not rtl_present():
             CAL.update(state="error", msg="no RTL-SDR plugged in"); return
+        main_sn = _arg_serial(dev["args"])
+        if any(s == main_sn or not main_sn for s, _ in dupes()):
+            CAL.update(state="error", msg="two SDRs report the same serial number, so the station can't tell which one "
+                       "it is measuring. Use 'Give it its own serial' above first.")
+            return
         # 1. find a steady reference and the dongle's error, at the site's current gain
         for ref in cal_refs(extra)[:8]:
             CAL["msg"] = "finding a reference: %.4f MHz (%s)" % (ref["f"], ref["why"])
             r = _measure(dev["args"], ref["f"], prior, g0)
-            r["why"] = ref["why"]
+            r["why"] = ref["why"]; r["site"] = ref.get("site")
             if "ppm" in r and r["snr"] >= 10: good.append(r)
             elif "ppm" in r: r["weak"] = True
             CAL["results"].append(r)
@@ -1034,7 +1076,13 @@ def calibrate(extra=None, auto=False):
             CAL.update(state="error", msg="no reference signal strong enough (antenna connected? try entering a "
                        "frequency that is always on the air)")
             return
-        ref = max(good, key=lambda g: g["snr"])
+        # the gain is judged on a carrier in the site's own band (the site's control channel best): a strong P25
+        # control channel 400 MHz away says little about overload or noise on 453/460 MHz
+        own = [g for g in good if g.get("site")]
+        sf = [float(c["freq"]) for c in ((site or {}).get("channels") or [])]
+        near = [g for g in good if sf and min(abs(g["f"] - f) for f in sf) <= 30]
+        ref = max(own or near or good, key=lambda g: g["snr"])
+        judge_gain = bool(own or near)
         est = ref["ppm"]
         # 2. gain: step through the tuner's gains on that carrier, then re-check the best two (a control channel
         #    that hops to its alternate mid-sweep would otherwise look like a bad gain)
@@ -1046,8 +1094,9 @@ def calibrate(extra=None, auto=False):
                 snr[g] = max(snr.get(g, -99), m["snr"]); clips[g] = max(clips.get(g, 0), m["clip"])
                 if m["snr"] >= 10 and m["clip"] < 0.5: ppms.append(m["ppm"])
             CAL["gains"] = [{"gain": k, "snr": snr[k], "clip": clips[k]} for k in sorted(snr)]
-        for g in GAINS: at(g)
-        for g in sorted(snr, key=lambda k: -snr[k])[:2]: at(g)
+        if judge_gain:
+            for g in GAINS: at(g)
+            for g in sorted(snr, key=lambda k: -snr[k])[:2]: at(g)
         ok = {g: s for g, s in snr.items() if clips.get(g, 0) < 0.5} or snr
         gain = None
         if ok:
@@ -1058,10 +1107,30 @@ def calibrate(extra=None, auto=False):
         _save_ppm(ppm, ref["f"])
         if gain is not None and site and abs(gain - g0) > 0.05:
             site = dict(site); site["gain"] = "LNA:%d" % int(round(gain)); save_site(site)
+        # 4. the site's other dongles: frequency only, on the same reference at the same gain
+        known = meta_get("dongle_ppm") or {}; others = []
+        main_id = dongle_id(); ds = all_dongles(); sers = [s for _, s in ds]
+        for did, sn in ds:                        # every other dongle plugged in, used by this site or not
+            if did == main_id: continue
+            if sers.count(sn) > 1:
+                others.append("%s: shares serial %s with another SDR, see the SDR panel" % (did, sn)); continue
+            CAL["msg"] = "second SDR: %s" % did
+            rs = [_measure("rtl=%s" % sn, ref["f"], float(known.get(did, 0.0)), gain if gain is not None else g0)
+                  for _ in range(2)]
+            for r in rs: r["why"] = did; CAL["results"].append(r)
+            ok2 = sorted(r["ppm"] for r in rs if "ppm" in r and r["snr"] >= 10)
+            if ok2:
+                p2 = round(ok2[len(ok2) // 2], 1); known[did] = p2; meta_set("dongle_ppm", known)
+                others.append("%s %+.1f ppm" % (did, p2))
+            else:
+                others.append("%s: no usable signal" % did)
+        g_txt = ("gain %g dB (was %g)" % (gain, g0)) if gain is not None else \
+                "gain left at %g dB (no steady signal in this site's band to judge it by)" % g0
         CAL.update(state="done", ppm=ppm, gain=gain,
-                   msg="%scorrection %+.1f ppm (was %+.1f), gain %s dB (was %g): %.4f MHz %.0f dB above noise"
-                   % ("automatic: " if auto else "", ppm, CAL["prior"], ("%g" % gain) if gain is not None else "?", g0,
-                      ref["f"], snr.get(gain, ref["snr"]) if gain is not None else ref["snr"]))
+                   msg="%scorrection %+.1f ppm (was %+.1f), %s; reference %.4f MHz %.0f dB above noise%s"
+                   % ("automatic: " if auto else "", ppm, CAL["prior"], g_txt, ref["f"],
+                      snr.get(gain, ref["snr"]) if gain is not None else ref["snr"],
+                      "; second SDR " + "; ".join(others) if others else ""))
         COUNTS["calibrations"] += 1
     except Exception as e:
         CAL.update(state="error", msg="calibration failed: %s" % e)
@@ -1070,14 +1139,97 @@ def calibrate(extra=None, auto=False):
         RUN["calibrating"] = False; RUN["started"] = time.time()
         threading.Thread(target=H["op25_start"], daemon=True).start()
 
+def sdr_alert(site):
+    """Short text for Touch View when the dongles need the user (None when all is well)."""
+    try:
+        if CAL.get("state") == "replug" and CAL.get("replug"): return "unplug and replug the %s" % CAL["replug"]["name"]
+        if dupes(): return "two SDRs share a serial: More → Setup"
+        present = {s for _, s in all_dongles()}
+        if any(s not in present for s in (site or {}).get("rtls") or []): return "second SDR missing: check the hub"
+    except Exception:
+        pass
+    return None
+
+def dupes():
+    """[(serial, [ids])] for serials more than one plugged-in dongle reports (most ship as 00000001)."""
+    ds = all_dongles(); out = []
+    for s in sorted({s for _, s in ds}):
+        ids = [i for i, x in ds if x == s]
+        if len(ids) > 1: out.append((s, ids))
+    return out
+
+def _fix_target():
+    """Which dongle of a shared-serial pair gets a new serial: not the main one (keeps its correction and the
+    SDR_ARGS pin); between identical twins either."""
+    d = dupes()
+    if not d: return None, None
+    s, ids = d[0]; main = dongle_id()
+    return next((i for i in ids if i != main), ids[-1]), s
+
+def serial_fix():
+    """Step 1 of the guided fix: write a new serial into one dongle's EEPROM. It only shows after a replug
+    (step 2, the user); tick() notices it and runs a calibration (step 3)."""
+    import ctypes
+    target, old = _fix_target()
+    if not target: raise ValueError("no two SDRs share a serial number")
+    used = {s for _, s in all_dongles()} | {k.rsplit("SN ", 1)[-1] for k in (meta_get("dongle_ppm") or {})}
+    n = 2
+    while "%08d" % n in used: n += 1
+    new = "%08d" % n
+    mk_pr = target.rsplit(" SN ", 1)[0]
+    RUN["calibrating"] = True
+    try:
+        H["op25_stop"](); RUN["on"] = False; time.sleep(1.5)
+        lib = ctypes.CDLL("librtlsdr.so.0"); idx = None
+        for i in range(lib.rtlsdr_get_device_count()):
+            m, p, s = (ctypes.create_string_buffer(256) for _ in range(3))
+            if lib.rtlsdr_get_device_usb_strings(i, m, p, s) != 0: continue
+            name = " ".join(x for x in (m.value.decode(errors="replace"), p.value.decode(errors="replace")) if x)
+            if s.value.decode(errors="replace") == old and name == mk_pr: idx = i
+        if idx is None: raise RuntimeError("could not find %s" % target)
+        r = subprocess.run(["rtl_eeprom", "-d", str(idx), "-s", new], input="y\n", capture_output=True, text=True, timeout=30)
+        if "successfully written" not in (r.stdout + r.stderr):
+            raise RuntimeError("the dongle refused the new serial: %s" % ((r.stderr or r.stdout).strip().splitlines() or ["?"])[-1])
+        known = meta_get("dongle_ppm") or {}
+        if target in known: known["%s SN %s" % (mk_pr, new)] = known[target]; meta_set("dongle_ppm", known)
+        CAL.update(state="replug", running=False, results=[], gains=[],
+                   replug={"name": mk_pr, "old": old, "new": new, "t": time.time()},
+                   msg="Unplug the %s and plug it back in." % mk_pr)
+        return CAL["replug"]
+    finally:
+        RUN["calibrating"] = False; RUN["started"] = time.time()
+        threading.Thread(target=H["op25_start"], daemon=True).start()
+
+def replug_check():
+    """From tick(): the dongle came back with its new serial -> use it on the active site, then calibrate all."""
+    rp = CAL.get("replug") or {}
+    if CAL.get("state") != "replug" or not rp: return
+    if not any(s == rp["new"] for _, s in all_dongles()): return
+    site = active_site()
+    if site and rp["new"] != _arg_serial(H["dev"].get("args")) and rp["new"] not in (site.get("rtls") or []):
+        site = dict(site); site["rtls"] = list(site.get("rtls") or []) + [rp["new"]]; save_site(site)
+    CAL["replug"] = None
+    CAL.update(state="running", running=True, msg="the %s is back as serial %s: calibrating" % (rp["name"], rp["new"]))
+    threading.Thread(target=calibrate, daemon=True).start()
+
 def cal_status():
     d = {k: CAL.get(k) for k in ("state", "msg", "results", "gains", "ppm", "gain", "t", "running")}
     d["current"] = float(H["dev"].get("ppm") or 0.0)
     d["site_gain"] = _gain_of(active_site())
     d["last"] = meta_get("ppm_cal")
     d["refs"] = cal_refs()[:4]
-    try: d["dongle"] = dongle_id()
-    except Exception: d["dongle"] = None
+    try:
+        d["dongle"] = dongle_id()
+        known = meta_get("dongle_ppm") or {}
+        d["dongles"] = [{"id": i, "serial": s, "main": i == d["dongle"], "ppm": known.get(i),
+                         "in_site": s in ((active_site() or {}).get("rtls") or [])} for i, s in all_dongles()]
+        d["dupes"] = [{"serial": s, "ids": ids} for s, ids in dupes()]
+        t, _ = _fix_target(); d["fix_target"] = t.rsplit(" SN ", 1)[0] if t else None
+        present = {s for _, s in all_dongles()}
+        d["missing"] = [s for s in ((active_site() or {}).get("rtls") or []) if s not in present]
+        d["replug"] = CAL.get("replug") if CAL.get("state") == "replug" else None
+    except Exception:
+        d["dongle"] = None; d["dongles"] = []; d["dupes"] = []; d["missing"] = []
     return d
 
 # --------------------------------------------------------------------------------- signal strength
@@ -1207,6 +1359,7 @@ def live():
         return {"enabled": active(), "running": RUN["on"] and H["op25_running"](), "site": site, "err": RUN["err"],
                 "calibrating": bool(RUN.get("calibrating")), "ppm": float(H["dev"].get("ppm") or 0.0),
                 "today": today_totals((site or {}).get("id") or "", now) if site else None,
+                "sdr_alert": sdr_alert(site),
                 "windows": [dict(w, monitored=(i in RUN["assign"])) for i, w in enumerate(wins)],
                 "rotating": len(wins) > len(RUN["assign"]) if wins else False,
                 "next_rotate": (RUN["rot_at"] + float((site or {}).get("dwell") or 300) - now) if len(wins) > len(RUN["assign"]) else None,
@@ -1662,6 +1815,14 @@ def register(app, hooks):
         if active(): restart()
         return jsonify(dict(cal_status(), ok=True))
 
+    @app.route("/api/trbo/sdr_serial", methods=["POST"])
+    def trbo_sdr_serial():
+        """Guided fix for two dongles sharing a serial: writes a new one, then waits for the replug."""
+        if CAL["running"]: return jsonify(dict(cal_status(), ok=False, err="calibration running"))
+        try: serial_fix()
+        except Exception as e: return jsonify(dict(cal_status(), ok=False, err=str(e)))
+        return jsonify(dict(cal_status(), ok=True))
+
     @app.route("/api/trbo/clear", methods=["POST"])
     def trbo_clear():
         """{site: id} clears that site's logged traffic; {all: true} every site's."""
@@ -1806,7 +1967,7 @@ def register(app, hooks):
         used = [d["args"] for d in RUN["devices"]]
         try:
             sys.path.insert(0, "/opt/clockwork-orange/lib"); import co_radio
-            return jsonify({"rtls": co_radio.status(), "used": used})
+            return jsonify({"rtls": co_radio.status(), "used": used, "main": _arg_serial(H["dev"].get("args"))})
         except Exception as e:
             return jsonify({"rtls": [], "used": used, "err": str(e)})
 
