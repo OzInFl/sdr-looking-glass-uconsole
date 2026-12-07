@@ -1330,9 +1330,9 @@ async function clRefresh(force){
   if(document.activeElement!==$i('clScope'))$i('clScope').value=s.scope||'all';
   if(document.activeElement!==$i('clDays'))$i('clDays').value=s.keep_days||30;
   $i('clStat').textContent=r.disabled?'log database unavailable':(r.today+' events today · '+r.total+' kept · '+(r.db_mb??'?')+' MB'+
-    (r.run?' · run #'+r.run+' recording':' · not recording (no P25 system running)')+(r.queue>50?' · '+r.queue+' waiting':'')+(r.dropped?' · '+r.dropped+' dropped':''));
+    (r.run?' · run #'+r.run+' recording':' · not recording (no P25 system running)')+(r.queue>50?' · '+r.queue+' waiting':'')+(r.dropped?' · '+r.dropped+' dropped':'')+((r.clock||{}).src?' · clock: '+r.clock.src:''));
   const w=[],c=r.clock||{};if(r.err)w.push('write error: '+r.err);
-  if(c.ntp===false&&!c.rtc)w.push('clock not synchronised (no network time, no RTC): logged times may be off');
+  if(c.ntp===false&&!c.rtc)w.push('clock not synchronised (no GPS fix, no network time, no RTC): logged times may be off until it is');if(c.jump&&Date.now()/1000-c.jumped<3600)w.push('clock was corrected by '+Math.round(c.jump)+' s '+Math.round((Date.now()/1000-c.jumped)/60)+' min ago; the report notes which times were affected');
   if(c.gps_off!=null&&Math.abs(c.gps_off)>5)w.push('GPS says the clock is off by '+Math.round(c.gps_off)+' s');
   $i('clWarn').innerHTML=w.map(x=>'<div style="color:#fb923c">&#9888; '+pgrEsc(x)+'</div>').join('');
   const ws=r.wsess||{rids:[]};$i('clWs').innerHTML=ws.on?'&#9632; End &amp; build report':'&#9654; Start watch period';$i('clWs').classList.toggle('on',!!ws.on);$i('clWsRep').style.display=ws.on?'':'none';

@@ -34,7 +34,7 @@ _LOCAL = threading.local()
 KINDS = ("GRANT", "AFFIL", "REG", "DEREG", "REGFAIL", "DENY", "QUEUED", "XFN", "ALERT", "EMERG",
          "STATUS", "DATA", "CRYPT")
 RARE = {"REGFAIL", "DENY", "QUEUED", "XFN", "ALERT", "EMERG", "STATUS", "DATA", "CRYPT"}
-MARKS = ("START", "SITE", "CCLOST", "SYNCLOST", "ADJ", "NOTE")
+MARKS = ("START", "SITE", "CCLOST", "SYNCLOST", "ADJ", "NOTE", "CLOCK")
 DEFAULTS = {"on": True, "scope": "all", "keep_days": 30}
 EV_COLS = ("t", "run", "kind", "rid", "src", "tg", "freq", "emerg", "enc", "granted", "kind2", "reason",
            "wacn", "sysid", "rfss", "site", "nac", "cc", "watched", "lat", "lon", "raw")
@@ -80,6 +80,8 @@ def _init():
       CREATE TABLE IF NOT EXISTS periods (id INTEGER PRIMARY KEY, start REAL, end REAL, rids TEXT, label TEXT,
           report TEXT);
     """)
+    try: c.execute("ALTER TABLE runs ADD COLUMN clk TEXT")     # clock source at run start (GPS / network / none)
+    except Exception: pass
     # a run that was never closed (power cut / crash) ends at its last write
     c.execute("UPDATE runs SET end = COALESCE(last, start) WHERE end IS NULL")
     p = c.execute("SELECT * FROM periods WHERE end IS NULL ORDER BY id DESC LIMIT 1").fetchone()
@@ -150,6 +152,8 @@ def _writer():
             finally:
                 with PEND_LOCK: PEND[0] -= len(rows)
         now = time.time()
+        try: _step_check()
+        except Exception: pass
         if now - last_clock > 600 and ST["run"]:
             last_clock = now
             try:
@@ -198,9 +202,38 @@ def gps_offset(timeout=2.0):
         pass
     return None
 
+def clock_src():
+    """What is setting the clock right now: 'GPS', 'network', or None (not synchronised). chrony if present."""
+    t = _sh(["chronyc", "-c", "-n", "tracking"]).split(",")
+    if len(t) >= 14:
+        if "not synchron" in t[13].lower() or t[2] == "0": return None
+        return "GPS" if t[1] in ("GPS", "PPS") else "network"
+    ntp = _sh(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
+    return "network" if ntp == "yes" else None
+
 def clock_state():
     ntp = {"yes": True, "no": False}.get(_sh(["timedatectl", "show", "-p", "NTPSynchronized", "--value"]))
-    return {"ntp": ntp, "rtc": os.path.exists("/dev/rtc0")}
+    src = clock_src()
+    return {"ntp": True if src else ntp, "src": src, "rtc": os.path.exists("/dev/rtc0")}
+
+def _step_check():
+    """Notice the wall clock jumping (chrony stepping it to GPS / network time) and log it, with how far it moved:
+    every time logged before the jump was off by that much. Wall minus monotonic only changes when the clock is set."""
+    d = time.time() - time.monotonic(); prev = ST.get("wall_mono")
+    ST["wall_mono"] = d
+    if prev is None or abs(d - prev) < 2: return
+    jump = d - prev; src = clock_src(); ST["clock"].update(src=src, ntp=bool(src) or ST["clock"].get("ntp"), jump=jump, jumped=time.time())
+    if ST["run"]:
+        _put("sql", ("UPDATE runs SET clk=?, ntp=? WHERE id=?", (src, 1 if src else 0, ST["run"])))
+    mark("CLOCK", None, kind2="clock corrected by %s%s" % (_dur(jump), " (%s time)" % src if src else ""),
+         reason="times logged before this are %s %s" % (_dur(abs(jump))[1:], "early" if jump > 0 else "late"))
+
+def _dur(s):
+    a = abs(s); sg = "-" if s < 0 else "+"
+    if a < 120: return "%s%.0f s" % (sg, a)
+    if a < 7200: return "%s%.0f min" % (sg, a / 60)
+    if a < 172800: return "%s%.1f h" % (sg, a / 3600)
+    return "%s%.1f days" % (sg, a / 86400)
 
 
 # ----------------------------------------------------------------- hooks called by app.py
@@ -215,10 +248,10 @@ def start_run(sid, rec, cc_only, wideband):
     ck = clock_state(); ST["clock"].update(ck)
     now = time.time()
     with LOCKW:
-        cur = _conn().execute("INSERT INTO runs(start,sid,name,wacn,sysid,ccs,cc_only,wideband,ntp,rtc,last) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        cur = _conn().execute("INSERT INTO runs(start,sid,name,wacn,sysid,ccs,cc_only,wideband,ntp,rtc,last,clk) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                               (now, sid, rec.get("name"), rec.get("wacn"), rec.get("sysid"),
                                json.dumps(list(rec.get("control_channels") or [])), int(bool(cc_only)), int(bool(wideband)),
-                               None if ck["ntp"] is None else int(ck["ntp"]), int(ck["rtc"]), now))
+                               None if ck["ntp"] is None else int(ck["ntp"]), int(ck["rtc"]), now, ck["src"]))
     ST.update(run=cur.lastrowid, run_start=now, site_key=None, dedup={}, marks={})
     mark("START", None, kind2="monitoring %s" % (rec.get("name") or sid),
          reason=("CC-only" if cc_only else "following voice (CC traffic is missed while a call is followed)") if not wideband else "wideband")
@@ -325,12 +358,15 @@ def status():
     if DB_PATH is None:
         return {"disabled": True, "settings": dict(DEFAULTS, on=False), "runs": [], "periods": [], "period": None, "clock": {}}
     c = _conn(); now = time.time()
+    if now - ST["clock"].get("src_t", 0) > 30:
+        try: ST["clock"].update(clock_state(), src_t=now)
+        except Exception: pass
     day0 = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
     today = c.execute("SELECT COUNT(*) FROM events WHERE t >= ?", (day0,)).fetchone()[0]
     total = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     try: mb = round(sum(os.path.getsize(DB_PATH + s) for s in ("", "-wal") if os.path.exists(DB_PATH + s)) / 1e6, 1)
     except Exception: mb = None
-    runs = [dict(r) for r in c.execute("""SELECT r.id, r.start, r.end, r.last, r.name, r.cc_only, r.wideband, r.ntp, r.rtc, r.gps_off,
+    runs = [dict(r) for r in c.execute("""SELECT r.id, r.start, r.end, r.last, r.name, r.cc_only, r.wideband, r.ntp, r.rtc, r.gps_off, r.clk,
                  (SELECT COUNT(*) FROM events e WHERE e.run=r.id AND e.kind IN (%s)) AS n,
                  (SELECT COUNT(*) FROM events e WHERE e.run=r.id AND e.watched=1) AS nw,
                  (SELECT GROUP_CONCAT(DISTINCT e.rfss || '-' || e.site) FROM events e WHERE e.run=r.id AND e.kind='SITE') AS sites
@@ -432,7 +468,8 @@ def report(period=None, run=None, t0=None, t1=None):
     warn = []
     for r in runs:
         clk = []
-        if r.get("ntp") == 1: clk.append("network time OK")
+        if r.get("clk") == "GPS": clk.append("set by GPS")
+        elif r.get("ntp") == 1: clk.append("network time OK")
         elif r.get("ntp") == 0: clk.append("<span class='bad'>no network time</span>" + ("" if r.get("rtc") else " and no RTC"))
         if r.get("gps_off") is not None: clk.append("GPS says clock is off by %+.0f s" % r["gps_off"])
         if r.get("ntp") == 0 and not r.get("rtc"): warn.append(r["id"])
@@ -445,6 +482,13 @@ def report(period=None, run=None, t0=None, t1=None):
         out.append("<div class='warn'>Run(s) %s had no network time and no real-time clock: the times in this report come from a clock "
                    "that may have restarted from the last shutdown time. The order of events and the gaps between them are still right.</div>"
                    % ", ".join("#%d" % x for x in warn))
+    # a correction later in the same run still applies to this span's earlier (stale) times
+    jumps = c.execute("SELECT t, kind2, reason FROM events WHERE kind='CLOCK' AND run IN (%s) AND t >= ? ORDER BY t"
+                      % ",".join(str(int(r["id"])) for r in runs), (t0,)).fetchall() if runs else []
+    if jumps:
+        out.append("<div class='warn'>The clock was corrected during this time: %s. Events logged before a correction carry the old, wrong time; "
+                   "shift them by the amount shown. Each correction is also on the station timeline.</div>"
+                   % "; ".join("%s at %s (%s)" % (E(j["kind2"]), _lt(j["t"], True), E(j["reason"])) for j in jumps))
     if any(not r.get("cc_only") and not r.get("wideband") for r in runs):
         out.append("<div class='warn'>Following voice: with one narrow receiver, the control channel is not heard while a call is being followed, "
                    "so some grants, registrations and affiliations from those moments are missing. Use CC-only for complete control-channel logs.</div>")
@@ -470,7 +514,7 @@ def report(period=None, run=None, t0=None, t1=None):
         for a in adj:
             out.append("<tr><td>%s</td><td>%s</td><td>RFSS-site %s-%s</td><td>%s</td></tr>" % (E(a["kind2"] or ""), E(a["freq"] or ""), a["rfss"], a["site"], _lt(a["a"], True)))
         out.append("</table>")
-    tl = c.execute("SELECT * FROM events WHERE kind IN ('START','SITE','CCLOST','NOTE') AND t BETWEEN ? AND ? ORDER BY t LIMIT 400", (t0, t1)).fetchall()
+    tl = c.execute("SELECT * FROM events WHERE kind IN ('START','SITE','CCLOST','NOTE','CLOCK') AND t BETWEEN ? AND ? ORDER BY t LIMIT 400", (t0, t1)).fetchall()
     if tl:
         out.append("<h3>Station timeline</h3><table><tr><th>Time</th><th>Event</th><th>Detail</th><th>Site</th><th>CC / freq</th></tr>")
         for e in tl:
