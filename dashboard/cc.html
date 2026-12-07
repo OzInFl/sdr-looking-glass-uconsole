@@ -102,9 +102,15 @@
       <span class="sp"></span>
       <button id="wcAll" title="clear the kept history of every watched radio">Clear all</button>
       <button id="wsBtn">&#9654; Start watch report</button>
+      <button id="wsRep" style="display:none">Report so far</button>
       <span class="mut small" id="wsInfo"></span>
     </div>
     <div class="grid" id="watchBox"></div>
+    <div class="card" style="margin-top:.6rem"><h3>Control-channel log <span class="mut small" id="clStat"></span></h3>
+      <div class="row" style="margin:.2rem 0"><button id="clOn">Logging</button>
+        <input id="clNote" placeholder="note, e.g. at SOW 10" maxlength="200" style="flex:1;min-width:8rem"><button id="clNoteBtn">Add note</button></div>
+      <div id="clWarn" class="small"></div>
+      <div id="clBox" class="small"></div></div>
     <div class="card" style="margin-top:.6rem"><h3>Reports</h3><div id="repBox" class="small"></div></div>
     <div class="card" style="margin-top:.6rem"><h3>Radios heard (tap &#9733; to watch)</h3><div id="radBox"></div></div>
   </section>
@@ -280,7 +286,30 @@ async function watch(rid,on){if(!/^\d+$/.test(String(rid)))return toast('enter a
 $('ridAdd').onclick=()=>{watch($('ridIn').value.trim(),true);$('ridIn').value='';};
 $('ridIn').onkeydown=e=>{if(e.key==='Enter')$('ridAdd').click();};
 $('wsBtn').onclick=async()=>{const on=D&&D.wsess.on;const r=await api('/api/watchsess/'+(on?'stop':'start'),{});
-  if(r.msg)toast(r.msg);if(r.report)window.open('/api/report/'+encodeURIComponent(r.report),'_blank');poll();};
+  if(r.msg)toast(r.msg);if(r.report)window.open('/api/report/'+encodeURIComponent(r.report),'_blank');poll();clPoll();};
+$('wsRep').onclick=async()=>{toast('building report…');const r=await api('/api/watchsess/report',{});
+  if(r.msg)toast(r.msg);if(r.report)window.open('/api/report/'+encodeURIComponent(r.report),'_blank');};
+// ---- control-channel log (cclog.db)
+let CL=null;
+const clT=t=>t?new Date(t*1000).toLocaleString([],{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
+async function clPoll(){if(TAB!=='watch')return;let r;try{r=await (await fetch('/api/cclog')).json();}catch(e){return;}CL=r;
+  const s=r.settings||{};$('clOn').innerHTML=s.on?'&#9679; Logging ON':'&#9675; Logging OFF';$('clOn').className=s.on?'pri':'';
+  $('clStat').textContent=r.disabled?'unavailable':(r.today+' today · '+r.db_mb+' MB'+(r.run?' · recording':' · not recording'));
+  const c=r.clock||{},w=[];if(r.err)w.push('write error: '+r.err);if(c.ntp===false&&!c.rtc)w.push('clock not synchronised: logged times may be off');
+  if(c.gps_off!=null&&Math.abs(c.gps_off)>5)w.push('GPS says the clock is off by '+Math.round(c.gps_off)+' s');
+  $('clWarn').innerHTML=w.map(x=>'<div class="b r" style="display:block;margin:.2rem 0">'+E(x)+'</div>').join('');
+  const btn=(k,id)=>`<button data-clrep="${k}:${id}">report</button> <a href="/api/cclog/events.csv?${k}=${id}">CSV</a>`;
+  $('clBox').innerHTML='<table><tr><th>Watch</th><th>Start</th><th>End</th><th>Radios</th><th>Ev</th><th></th></tr>'+
+    ((r.periods||[]).slice(0,6).map(p=>`<tr><td>#${p.id}</td><td>${clT(p.start)}</td><td>${p.end?clT(p.end):'<b>open</b>'}</td><td>${E(p.rids.join(', '))}</td><td>${p.n}</td><td>${btn('period',p.id)}</td></tr>`).join('')||'<tr><td colspan="6" class="mut">none yet</td></tr>')+
+    '</table><table style="margin-top:.4rem"><tr><th>Run</th><th>System</th><th>Start</th><th>End</th><th>Sites</th><th>Ev</th><th></th></tr>'+
+    ((r.runs||[]).slice(0,8).map(x=>`<tr><td>#${x.id}</td><td>${E(x.name||'')}</td><td>${clT(x.start)}</td><td>${x.id===r.run?'<b>now</b>':clT(x.end||x.last)}</td><td>${E(x.sites||'')}</td><td>${x.n}</td><td>${btn('run',x.id)}</td></tr>`).join('')||'<tr><td colspan="7" class="mut">nothing logged yet</td></tr>')+'</table>';}
+$('clOn').onclick=async()=>{await api('/api/cclog/settings',{on:!(CL&&CL.settings&&CL.settings.on)});clPoll();};
+$('clNoteBtn').onclick=async()=>{const t=$('clNote').value.trim();if(!t)return;const r=await api('/api/cclog/note',{text:t});
+  if(r.ok){$('clNote').value='';toast('note added to the log');}else toast(r.err||'failed');};
+$('clNote').onkeydown=e=>{if(e.key==='Enter')$('clNoteBtn').click();};
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-clrep]');if(!b)return;const [k,id]=b.dataset.clrep.split(':');
+  toast('building report…');const r=await api('/api/cclog/report',{[k]:id});if(r.ok)window.open('/api/report/'+encodeURIComponent(r.report),'_blank');else toast(r.err||'report failed');});
+setInterval(clPoll,5000);
 document.addEventListener('click',e=>{const w=e.target.closest('[data-watch]');if(w)watch(w.dataset.watch,w.dataset.on==='1');
   const c=e.target.closest('[data-wclear]');if(c)api('/api/watch/clear',{rid:c.dataset.wclear}).then(poll);});
 $('wcAll').onclick=()=>{if(confirm('Clear the kept history of every watched radio? (They stay on watch.)'))api('/api/watch/clear',{}).then(poll);};
@@ -392,6 +421,7 @@ function renderAct(){document.querySelectorAll('#actFilt button[data-af]').forEa
   $('actBox').innerHTML=ev.length?'<table class="feed"><tr><th>Time</th><th>Event</th><th>Radio</th><th>Talkgroup</th><th>MHz</th><th>Detail</th></tr>'+ev.map(evRow).join('')+'</table>':'<div class="empty">No matching activity yet.</div>';}
 function renderWatch(){
   const w=D.wsess;$('wsBtn').className=w.on?'stop':'';$('wsBtn').innerHTML=w.on?'&#9632; End watch &amp; make report':'&#9654; Start watch report';
+  $('wsRep').style.display=w.on?'':'none';if(!CL)clPoll();
   $('wsInfo').textContent=w.on?('recording since '+w.start+' · '+w.events+' events'):(D.watch.length?'':'add radio IDs, then start a watch report');
   $('watchBox').innerHTML=D.watch_diag.length?D.watch_diag.map(r=>{
     const ev=(r.events||[]).slice(-8).reverse().map(e=>`<div class="small">${E(e.ts)} <span class="b ${KB[e.kind]||''}">${E(e.kind)}</span>${e.tg!=null?' TG '+e.tg+(e.tgtag?' '+E(e.tgtag):''):''}${e.granted===false?' <span class="b r">DENIED</span>':''}${e.reason?' '+E(e.reason):''}</div>`).join('');

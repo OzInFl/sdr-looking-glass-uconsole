@@ -9,3 +9,4 @@ dashboard/rids.json
 *.bak
 *.log
 dashboard/trbo.db*
+dashboard/cclog.db*

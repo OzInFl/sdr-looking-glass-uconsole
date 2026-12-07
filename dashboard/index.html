@@ -418,6 +418,24 @@
       <div class="grid2"><div><div class="phead" style="cursor:default"><div class="ttl">Adjacent Sites</div></div><div class="scroll"><table id="adj"></table></div></div>
         <div><div class="phead" style="cursor:default"><div class="ttl">Band Plan</div></div><div class="scroll"><table id="band"></table></div></div></div></div>
   </section>
+  <section class="panel" data-id="cclog" data-view="system">
+    <div class="phead" draggable="true"><div class="ttl"><svg class="ic grip"><use href="#i-grip"/></svg><svg class="ic"><use href="#i-list"/></svg>Control-Channel Log — saved to disk, survives reboots</div><span class="x" data-collapse>—</span></div>
+    <div class="pbody">
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <button id="clOn" class="go">&#9679; Logging</button>
+        <select id="clScope" title="what to keep"><option value="all">all pertinent CC traffic</option><option value="watched">watched radios only</option></select>
+        <label class="small mut" style="margin:0">keep <input id="clDays" type="number" min="1" max="365" style="width:52px"> days</label>
+        <span id="clStat" class="small mut"></span></div>
+      <div id="clWarn" class="small" style="margin:4px 0"></div>
+      <div style="display:flex;gap:6px;align-items:center;margin:6px 0"><input id="clNote" placeholder="note for the log, e.g. parked at SOW 10, antenna on roof" style="flex:1" maxlength="200"><button id="clNoteBtn">Add note</button></div>
+      <div class="dk" style="margin-top:8px">Watch period <span class="small mut">(radio IDs from the Watch menu: every event, raw OP25 line, uplink RF/BER and voice errors)</span></div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0"><button id="clWs" class="go">&#9654; Start watch period</button><button id="clWsRep" style="display:none">Report so far</button><span id="clWsInfo" class="small mut"></span></div>
+      <div class="scroll" style="max-height:180px"><table id="clPer"></table></div>
+      <div class="dk" style="margin-top:10px">Monitoring runs <span class="small mut">(one per start of the receiver / system change)</span></div>
+      <div class="scroll" style="max-height:220px"><table id="clRuns"></table></div>
+      <div class="small mut" style="margin-top:6px">Logged: grants, affiliations, registrations and failures, de-registrations, denials, queued calls, emergencies, status and messages, remote commands (inhibit, radio check), data grants and encryption, each with the site and control channel it came from; site changes, lost control channel and neighbour sites. Reports and CSVs go to ~/lg-reports.</div>
+    </div>
+  </section>
   <section class="panel" data-id="radiodiag" data-view="system">
     <div class="phead" draggable="true"><div class="ttl"><svg class="ic grip"><use href="#i-grip"/></svg><svg class="ic"><use href="#i-signal"/></svg>Radio Diagnostics — BER of every radio seen</div><span class="x" data-collapse>—</span></div>
     <div class="pbody">
@@ -1300,6 +1318,44 @@ document.getElementById('dlBtn').onclick=async()=>{await j('/api/diaglog/'+(RD.d
 document.getElementById('wsBtn').onclick=async()=>{const on=RD.wsess&&RD.wsess.on;const r=await j('/api/watchsess/'+(on?'stop':'start'),{});
   document.getElementById('wsStatus').textContent=r.ok?r.msg:('✗ '+(r.err||'failed'));if(r.ok&&r.report)window.open('/api/report/'+encodeURIComponent(r.report),'_blank');setTimeout(rdRefresh,500);};
 setInterval(rdRefresh,3000); rdRefresh();
+// ---- control-channel log (cclog.db): logging switch, notes, watch periods, runs, reports
+let CL={};
+const $i=id=>document.getElementById(id);
+const clT=t=>t?new Date(t*1000).toLocaleString([],{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'';
+const clBtns=(k,id,rep)=>`<button data-clrep="${k}:${id}" style="padding:2px 8px">report</button> <a href="/api/cclog/events.csv?${k}=${id}">CSV</a>`+(rep?` · <a href="/api/report/${encodeURIComponent(rep)}" target="_blank">last</a>`:'');
+async function clRefresh(force){
+  if(!force&&!$i('main').classList.contains('v-system'))return;
+  let r;try{r=await (await fetch('/api/cclog')).json();}catch(e){return;}CL=r;
+  const s=r.settings||{};$i('clOn').innerHTML=s.on?'&#9679; Logging ON':'&#9675; Logging OFF';$i('clOn').classList.toggle('on',!!s.on);
+  if(document.activeElement!==$i('clScope'))$i('clScope').value=s.scope||'all';
+  if(document.activeElement!==$i('clDays'))$i('clDays').value=s.keep_days||30;
+  $i('clStat').textContent=r.disabled?'log database unavailable':(r.today+' events today · '+r.total+' kept · '+(r.db_mb??'?')+' MB'+
+    (r.run?' · run #'+r.run+' recording':' · not recording (no P25 system running)')+(r.queue>50?' · '+r.queue+' waiting':'')+(r.dropped?' · '+r.dropped+' dropped':''));
+  const w=[],c=r.clock||{};if(r.err)w.push('write error: '+r.err);
+  if(c.ntp===false&&!c.rtc)w.push('clock not synchronised (no network time, no RTC): logged times may be off');
+  if(c.gps_off!=null&&Math.abs(c.gps_off)>5)w.push('GPS says the clock is off by '+Math.round(c.gps_off)+' s');
+  $i('clWarn').innerHTML=w.map(x=>'<div style="color:#fb923c">&#9888; '+pgrEsc(x)+'</div>').join('');
+  const ws=r.wsess||{rids:[]};$i('clWs').innerHTML=ws.on?'&#9632; End &amp; build report':'&#9654; Start watch period';$i('clWs').classList.toggle('on',!!ws.on);$i('clWsRep').style.display=ws.on?'':'none';
+  $i('clWsInfo').textContent=ws.on?('#'+ws.id+' since '+ws.start+' · '+ws.events+' watched events · '+ws.rids.length+' radio(s)'):(ws.rids.length?ws.rids.length+' radio(s) on watch: '+ws.rids.join(', '):'add radio IDs in the Watch menu first');
+  $i('clPer').innerHTML='<thead><tr><th>#</th><th>Start</th><th>End</th><th>Radios</th><th class="num">Watched events</th><th></th></tr></thead><tbody>'+
+    ((r.periods||[]).map(p=>`<tr><td>${p.id}</td><td class="mono">${clT(p.start)}</td><td class="mono">${p.end?clT(p.end):'<b>open</b>'}</td><td class="mono">${pgrEsc(p.rids.join(', '))}</td><td class="num">${p.n}</td><td>${clBtns('period',p.id,p.report)}</td></tr>`).join('')||'<tr><td colspan="6" class="mut">no watch periods yet</td></tr>')+'</tbody>';
+  $i('clRuns').innerHTML='<thead><tr><th>#</th><th>System</th><th>Start</th><th>End</th><th>Mode</th><th>Sites</th><th class="num">Events</th><th class="num">Watched</th><th></th></tr></thead><tbody>'+
+    ((r.runs||[]).map(x=>`<tr><td>${x.id}</td><td>${pgrEsc(x.name||'')}</td><td class="mono">${clT(x.start)}</td><td class="mono">${x.id===r.run?'<b>recording</b>':clT(x.end||x.last)}</td><td>${x.cc_only?'CC only':x.wideband?'wideband':'voice follow'}</td><td class="mono">${pgrEsc(x.sites||'')}</td><td class="num">${x.n}</td><td class="num">${x.nw||''}</td><td>${clBtns('run',x.id)}</td></tr>`).join('')||'<tr><td colspan="9" class="mut">nothing logged yet</td></tr>')+'</tbody>';}
+const clSet=async b=>{await j('/api/cclog/settings',b);clRefresh(true);};
+$i('clOn').onclick=()=>clSet({on:!(CL.settings&&CL.settings.on)});
+$i('clScope').onchange=e=>clSet({scope:e.target.value});
+$i('clDays').onchange=e=>clSet({keep_days:e.target.value});
+$i('clNoteBtn').onclick=async()=>{const t=$i('clNote').value.trim();if(!t)return;const r=await j('/api/cclog/note',{text:t});
+  if(r.ok)$i('clNote').value='';$i('clStat').textContent=r.ok?'note added':('✗ '+(r.err||'failed'));};
+$i('clNote').onkeydown=e=>{if(e.key==='Enter')$i('clNoteBtn').click();};
+$i('clWs').onclick=async()=>{const on=CL.wsess&&CL.wsess.on;const r=await j('/api/watchsess/'+(on?'stop':'start'),{});
+  $i('clWsInfo').textContent=r.ok?r.msg:('✗ '+(r.err||'failed'));if(r.ok&&r.report)window.open('/api/report/'+encodeURIComponent(r.report),'_blank');setTimeout(()=>{clRefresh(true);rdRefresh();},400);};
+$i('clWsRep').onclick=async()=>{$i('clWsInfo').textContent='building report…';const r=await j('/api/watchsess/report',{});
+  $i('clWsInfo').textContent=r.ok?r.msg:('✗ '+(r.err||'failed'));if(r.ok&&r.report)window.open('/api/report/'+encodeURIComponent(r.report),'_blank');};
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-clrep]');if(!b)return;const [k,id]=b.dataset.clrep.split(':');
+  b.disabled=true;b.textContent='building…';const r=await j('/api/cclog/report',{[k]:id});b.disabled=false;b.textContent='report';
+  if(r.ok)window.open('/api/report/'+encodeURIComponent(r.report),'_blank');else alert(r.err||'report failed');clRefresh(true);});
+setInterval(clRefresh,3000); clRefresh(true);
 // ---- antenna / RSSI meter: fast poll while its panel is on screen, header pill otherwise
 let RS={peak:null};
 const rsCol=v=>v==null?'':(v>=-35?'#4ade80':v>=-55?'#facc15':'#f87171'), rsPct=v=>Math.max(0,Math.min(100,(v+90)/90*100));

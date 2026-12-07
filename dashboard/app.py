@@ -15,6 +15,7 @@ import urllib.request
 import numpy as np
 import db                                 # SQLite flat-file store (systems / tags / rids)
 import trbo                               # TRBO Monitor: MOTOTRBO / DMR repeaters + Capacity Max, usage logging (/trbo)
+import cclog                              # persistent P25 control-channel log + watch periods (cclog.db)
 try:
     import signalid                       # multi-protocol carrier classifier (POCSAG/FLEX/analog/spectral)
 except Exception:
@@ -168,7 +169,7 @@ OPCOUNTS = {}                              # opcode -> count
 SIGQUAL = {}                               # rid -> {rid, rf, ber, count, last, ber_max, rf_min, hist} from pwr_ctl_sig_qual
 VOICEQ = {}                                # rid -> voice-frame error rate as WE receive that talker (traffic channel)
 DIAGLOG = {"on": False, "file": None, "rows": 0, "error": None}      # radio diagnostics CSV log
-WSESS = {"on": False, "start": None, "rids": set(), "events": [], "sq": {}, "vq": {}}   # watch session -> report
+CUR_LINE = [None]                          # the OP25 line being parsed (kept with logged events: cclog)
 SUBS = []
 
 # ---- live RF tuning diagnostics, polled from OP25's own http terminal (:8081) ----
@@ -655,7 +656,8 @@ def publish(ev):
         WATCH_EVENTS.append(ev)
         for k in {str(ev.get("rid")), str(ev.get("src"))} & WATCH:
             WEV.setdefault(k, collections.deque(maxlen=200)).append(ev)
-        if WSESS["on"]: wsess_add(ev)
+    try: cclog.event(ev, STATE["system"], CUR_LINE[0])
+    except Exception: pass
     if DIAGLOG["on"] and ev.get("rid") not in (None, 0, ""):
         diag_row(ev["kind"].lower(), rid=ev.get("rid"), tg=ev.get("tg"), freq=ev.get("freq"), encrypted=ev.get("encrypted"),
                  emergency=ev.get("emergency"), detail=" ".join("%s=%s" % (k, ev[k]) for k in ("kind2", "granted", "reason") if k in ev))
@@ -957,10 +959,14 @@ def handle(name, m):
         sid = int(g["sid"]); touch_rid(sid, ts, "de_register"); emit("DEREG", ts, rid=sid)
     elif name == "rfss":
         sysd["sysid"] = "%03X" % int(g["syid"], 16); sysd["rfss"] = int(g["rfid"], 16); sysd["site"] = int(g["stid"]); sysd["cc"] = F5(g["cc"])
+        cclog.site_check(sysd)
     elif name == "net":
         sysd["wacn"] = "0x" + g["wacn"]; sysd["sysid"] = "%03X" % int(g["syid"], 16)
     elif name == "adj":
-        STATE["adjacent"][f"{g['rfid']}-{g['stid']}"] = {"rfid": g["rfid"], "stid": int(g["stid"]), "freq": F5(g["f"]), "last": ts}
+        ak = f"{g['rfid']}-{g['stid']}"
+        if ak not in STATE["adjacent"]:
+            cclog.mark("ADJ", sysd, kind2="RFSS %d site %d" % (int(g["rfid"], 16), int(g["stid"])), freq=F5(g["f"]), raw=CUR_LINE[0])
+        STATE["adjacent"][ak] = {"rfid": g["rfid"], "stid": int(g["stid"]), "freq": F5(g["f"]), "last": ts}
     elif name == "sccb":
         for fk in ("f1", "f2"):
             f = F5(g[fk])
@@ -970,8 +976,10 @@ def handle(name, m):
                                       "type": "TDMA" if name == "iden_tdma" else "FDMA", "slots": g.get("slots")}
     elif name == "cclost":
         STATE["counters"]["cc_timeouts"] = STATE["counters"].get("cc_timeouts", 0) + 1
+        cclog.mark("CCLOST", sysd, rate=10, kind2="control channel timeout", freq=F5(g["f"]))
     elif name == "synclost":
         STATE["counters"]["sync_losses"] = STATE["counters"].get("sync_losses", 0) + 1
+        cclog.mark("SYNCLOST", sysd, rate=30, kind2="sync lost")
     elif name == "keyload":
         kl = STATE.setdefault("keys_loaded", [])
         k = "0x%04x" % int(g["keyid"], 16)
@@ -992,7 +1000,7 @@ def handle(name, m):
         q["rf_min"] = min(q.get("rf_min", 15), rf)           # weakest the tower heard it
         h = q.setdefault("hist", []); h.append(ber); del h[:-24]
         diag_row("uplink_sq", rid=ta, rf=rf, ber=ber)
-        if WSESS["on"] and str(ta) in WATCH: WSESS["sq"].setdefault(str(ta), []).append((rf, ber))
+        if str(ta) in WATCH: cclog.quality(ta, sysd, "uplink", rf=rf, ber=ber)
 
     elif name == "verr":                        # per-call voice error rate -> credit the talker on that channel
         cm = re.match(r"\S+ \S+ \[(\d+)\]", m.string); c = STATE.get("chantg", {}).get(cm.group(1)) if cm else None
@@ -1003,7 +1011,7 @@ def handle(name, m):
             v.update(er=er, er_max=max(v["er_max"], er), tg=c["tg"], last=ts, _seen=now)
             if now - v["_logged"] >= 1:                                                 # 1 row/s/radio is plenty
                 v["_logged"] = now; diag_row("voice_err", rid=rid, tg=c["tg"], freq=c.get("freq"), voice_err=er)
-                if WSESS["on"] and str(rid) in WATCH: WSESS["vq"].setdefault(str(rid), []).append(er)
+                if str(rid) in WATCH: cclog.quality(rid, sysd, "voice", verr=er, tg=c["tg"], freq=c.get("freq"))
 
     elif name == "sngnt":                       # 0x14 SNDCP data channel GRANT as printed by OP25
         ch = int(g["c1"], 16); tgt = int(g["ta"])
@@ -1085,6 +1093,7 @@ def handle(name, m):
             emit("CRYPT", ts, tg=tg, algid=algname, keyid="0x" + g["keyid"])
 
 def parse_line(line):
+    CUR_LINE[0] = line
     gm = GENERIC.search(line)
     if gm:
         with LOCK:
@@ -1190,6 +1199,8 @@ def op25_stop():
             try: p.kill()
             except Exception: pass
     OP25["proc"] = None; OP25["running"] = False
+    try: cclog.end_run()
+    except Exception: pass
 
 def _reader(p):
     try:
@@ -1251,6 +1262,11 @@ def _op25_start():
                              cwd=APPS, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, errors="replace", bufsize=1)
         OP25["proc"] = p; OP25["running"] = True; OP25["error"] = None; OP25["since"] = time.time()
+        try:
+            s = SYSTEMS["systems"].get(sid) or TEMP_SYS[sid]
+            cclog.start_run(sid, s, CC_ONLY[0], bool(dev_sdr(s["sdr"]).get("wideband")))
+        except Exception as e:
+            print("cclog: run not started: %s" % e, file=sys.stderr)
         threading.Thread(target=_reader, args=(p,), daemon=True).start()
     except Exception as e:
         OP25["error"] = str(e); OP25["running"] = False
@@ -2503,6 +2519,8 @@ def api_watch():
     if d.get("on", True): WATCH.add(rid)
     else: WATCH.discard(rid); WKEEP.pop(rid, None); WEV.pop(rid, None)
     db.set_meta("watched_rids", sorted(WATCH))   # persist watch list across restarts
+    try: cclog.watch_rids(WATCH)                 # an open watch period keeps every radio watched during it
+    except Exception: pass
     return jsonify({"ok": True, "watch": sorted(WATCH)})
 
 @app.route("/api/watch/clear", methods=["POST"])
@@ -2543,12 +2561,6 @@ def diag_row(kind, **f):
     except Exception as e:
         DIAGLOG.update(on=False, error=str(e))
 
-def wsess_add(ev):
-    lat, lon = _here(); sd = STATE["system"]
-    WSESS["rids"].add(str(ev.get("rid")))
-    WSESS["events"].append({**ev, "wall": time.strftime("%Y-%m-%d %H:%M:%S"), "site": sd.get("site"),
-                            "rfss": sd.get("rfss"), "nac": sd.get("nac"), "lat": lat, "lon": lon})
-
 def radio_table():
     """Every radio seen: control-channel activity + uplink sig-qual (site-measured) + our voice error rate."""
     rows = []
@@ -2565,84 +2577,31 @@ def radio_table():
     rows.sort(key=lambda x: x["last"] or "", reverse=True)
     return rows
 
-def _stat(xs, f=max):
-    return f(xs) if xs else None
-
-def wsess_report():
-    """Build the watch-session report (HTML + CSV) and return the HTML file name."""
-    os.makedirs(REPORT_DIR, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S"); base = os.path.join(REPORT_DIR, "watch-" + stamp)
-    evs = list(WSESS["events"]); end = time.strftime("%Y-%m-%d %H:%M:%S")
-    with SYSLOCK: sname = SYSTEMS["systems"].get(SYSTEMS.get("active"), {}).get("name", "")
-    cols = ["wall", "kind", "rid", "ridalias", "tg", "tgtag", "freq", "encrypted", "emergency", "granted", "kind2", "reason", "site", "rfss", "nac", "lat", "lon"]
-    with open(base + ".csv", "w", newline="") as fh:
-        w = _csv.DictWriter(fh, cols, extrasaction="ignore"); w.writeheader(); [w.writerow(e) for e in evs]
-    E = _html.escape; out = []
-    out.append("<!doctype html><html><head><meta charset='utf-8'><title>Watch report %s</title><style>"
-               "body{font:13px/1.4 system-ui,sans-serif;margin:24px;color:#111}h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:22px 0 6px;border-bottom:2px solid #333}"
-               "table{border-collapse:collapse;margin:6px 0 10px;width:100%%}td,th{border:1px solid #bbb;padding:3px 6px;text-align:left;vertical-align:top}th{background:#eee}"
-               ".k{color:#555;width:220px}.sum td{width:auto}.mut{color:#777}@media print{h2{page-break-before:auto}}</style></head><body>" % stamp)
-    out.append("<h1>Radio watch report</h1><div class='mut'>System: <b>%s</b> &middot; %s &rarr; %s &middot; %d events &middot; generated by SDR Looking Glass</div>"
-               % (E(sname), E(WSESS["start"] or ""), E(end), len(evs)))
-    watched = sorted(set(str(x) for x in WATCH) | WSESS["rids"], key=lambda x: int(x) if x.isdigit() else 0)
-    out.append("<h2>Summary</h2><table class='sum'><tr><th>RID</th><th>Alias</th><th>Heard</th><th>First</th><th>Last</th><th>Grants</th><th>Talkgroups</th>"
-               "<th>Sites</th><th>Emerg</th><th>Enc calls</th><th>Uplink RF (min)</th><th>Uplink BER (max)</th><th>Voice err (max)</th></tr>")
-    per = {}
-    for rid in watched:
-        re_ = [e for e in evs if str(e.get("rid")) == rid]
-        grants = [e for e in re_ if e["kind"] == "GRANT"]
-        tgs = collections.Counter(e.get("tg") for e in re_ if e.get("tg") is not None)
-        sites = sorted({"%s-%s" % (e.get("rfss"), e.get("site")) for e in re_ if e.get("site") is not None})
-        sq = WSESS["sq"].get(rid, []); vq = WSESS["vq"].get(rid, [])
-        per[rid] = dict(evs=re_, grants=grants, tgs=tgs, sites=sites, sq=sq, vq=vq)
-        out.append("<tr><td><b>%s</b></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%d</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-            rid, E(rid_alias(rid)), "yes" if re_ else "<span class='mut'>not heard</span>",
-            E(re_[0]["wall"][11:]) if re_ else "", E(re_[-1]["wall"][11:]) if re_ else "", len(grants),
-            ", ".join("%s &times;%d" % (E("%s %s" % (t, tg_tag(t)) if tg_tag(t) else str(t)), n) for t, n in tgs.most_common(6)),
-            E(", ".join(sites)), sum(1 for e in grants if e.get("emergency")), sum(1 for e in grants if e.get("encrypted")),
-            _stat([x[0] for x in sq], min) if sq else "&mdash;", _stat([x[1] for x in sq]) if sq else "&mdash;",
-            "%.4f" % max(vq) if vq else "&mdash;"))
-    out.append("</table><div class='mut'>Uplink RF/BER are the codes the <i>site</i> reports for the radio (P25 Phase 2 power-control signal quality; "
-               "higher RF = stronger, higher BER = worse). Voice err is the vocoder error rate as this receiver decoded that radio's calls.</div>")
-    for rid in watched:
-        p = per[rid]
-        out.append("<h2>%s %s</h2>" % (rid, E(rid_alias(rid))))
-        if not p["evs"]:
-            out.append("<div class='mut'>Not heard during this session.</div>"); continue
-        kinds = collections.Counter(e["kind"] for e in p["evs"])
-        out.append("<table><tr><td class='k'>Activity</td><td>%s</td></tr>" % E(", ".join("%s %d" % kv for kv in kinds.most_common())))
-        out.append("<tr><td class='k'>Talkgroups</td><td>%s</td></tr>" % E(", ".join("%s %s (%d)" % (t, tg_tag(t), n) for t, n in p["tgs"].most_common())))
-        out.append("<tr><td class='k'>Sites (RFSS-site)</td><td>%s</td></tr>" % E(", ".join(p["sites"]) or "-"))
-        if p["sq"]:
-            out.append("<tr><td class='k'>Uplink sig-qual (site-measured)</td><td>%d samples &middot; RF last %s / min %s &middot; BER last %s / max %s</td></tr>"
-                       % (len(p["sq"]), p["sq"][-1][0], min(x[0] for x in p["sq"]), p["sq"][-1][1], max(x[1] for x in p["sq"])))
-        if p["vq"]:
-            out.append("<tr><td class='k'>Voice error rate (as received)</td><td>%d samples &middot; avg %.4f / max %.4f</td></tr>"
-                       % (len(p["vq"]), sum(p["vq"]) / len(p["vq"]), max(p["vq"])))
-        out.append("</table><table><tr><th>Time</th><th>Event</th><th>TG</th><th>Freq</th><th>Flags</th><th>Site</th><th>Position</th></tr>")
-        for e in p["evs"][-300:]:
-            flags = " ".join(x for x in (("EMERG" if e.get("emergency") else ""), ("ENC" if e.get("encrypted") else ""),
-                                         ("denied" if e.get("granted") is False else ""), e.get("kind2") or "", e.get("reason") or "") if x)
-            pos = "%.5f, %.5f" % (e["lat"], e["lon"]) if e.get("lat") is not None else ""
-            out.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-                E(e["wall"][11:]), E(e["kind"]), E("%s %s" % (e.get("tg") or "", e.get("tgtag") or "")), E(str(e.get("freq") or "")),
-                E(flags), E("%s-%s" % (e.get("rfss"), e.get("site")) if e.get("site") is not None else ""), E(pos)))
-        out.append("</table>")
-    out.append("</body></html>")
-    with open(base + ".html", "w", encoding="utf-8") as fh: fh.write("".join(out))
-    return os.path.basename(base + ".html")
-
 def _reports():
     os.makedirs(REPORT_DIR, exist_ok=True)
-    fs = sorted((f for f in os.listdir(REPORT_DIR) if f.endswith((".html", ".csv"))), reverse=True)[:30]
+    fs = sorted((f for f in os.listdir(REPORT_DIR) if f.endswith((".html", ".csv"))),
+                key=lambda f: os.path.getmtime(os.path.join(REPORT_DIR, f)), reverse=True)[:30]
     return [{"name": f, "kb": round(os.path.getsize(os.path.join(REPORT_DIR, f)) / 1024, 1)} for f in fs]
+
+WS_CNT = {"t": 0, "id": None, "n": 0}
+def wsess_status():
+    """The open watch period (cclog.db) in the shape the Watch menus already use."""
+    p = cclog.period_open()
+    if not p: return {"on": False, "start": None, "events": 0, "rids": sorted(str(x) for x in WATCH)}
+    if time.time() - WS_CNT["t"] > 4 or WS_CNT["id"] != p["id"]:
+        try:
+            n = cclog._conn().execute("SELECT COUNT(*) FROM events WHERE t >= ? AND watched=1", (p["start"],)).fetchone()[0]
+            WS_CNT.update(t=time.time(), id=p["id"], n=n)
+        except Exception: pass
+    return {"on": True, "id": p["id"], "start": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p["start"])),
+            "events": WS_CNT["n"], "rids": sorted(str(x) for x in WATCH)}
 
 @app.route("/api/radiodiag")
 def api_radiodiag():
     with LOCK: rows = radio_table()
     return jsonify({"radios": rows[:300], "n": len(rows), "reports": _reports(), "dir": REPORT_DIR,
                     "diaglog": {"on": DIAGLOG["on"], "file": os.path.basename(DIAGLOG["file"] or ""), "rows": DIAGLOG["rows"], "error": DIAGLOG["error"]},
-                    "wsess": {"on": WSESS["on"], "start": WSESS["start"], "events": len(WSESS["events"]), "rids": sorted(str(x) for x in WATCH)}})
+                    "wsess": wsess_status()})
 
 @app.route("/api/radiodiag.csv")
 def api_radiodiag_csv():
@@ -2662,14 +2621,68 @@ def api_diaglog(act):
 
 @app.route("/api/watchsess/<act>", methods=["POST"])
 def api_watchsess(act):
+    """Watch period: start / stop (stop builds the report). Kept in cclog.db, so it survives reboots."""
+    d = request.get_json(force=True, silent=True) or {}
     if act == "start":
         if not WATCH: return jsonify({"ok": False, "err": "add at least one radio ID to Watch first"}), 400
-        WSESS.update(on=True, start=time.strftime("%Y-%m-%d %H:%M:%S"), rids=set(), events=[], sq={}, vq={})
-        return jsonify({"ok": True, "msg": "watch session started for %d radio(s)" % len(WATCH)})
-    if not WSESS["on"]: return jsonify({"ok": False, "err": "no watch session running"}), 400
-    WSESS["on"] = False
-    with LOCK: name = wsess_report()
+        if not cclog.on(): cclog.settings({"on": True})
+        p = cclog.watch_start(WATCH, d.get("label", ""))
+        cclog.mark("NOTE", STATE["system"], kind2="watch period #%d started" % p["id"], reason=", ".join(sorted(WATCH)))
+        return jsonify({"ok": True, "msg": "watch period #%d started for %d radio(s); it is saved as it goes and survives a reboot" % (p["id"], len(WATCH))})
+    if act == "report":                          # report so far, period stays open
+        p = cclog.period_open()
+        if not p: return jsonify({"ok": False, "err": "no watch period open"}), 400
+        name = cclog.report(period=p["id"])
+        return jsonify({"ok": True, "report": name, "msg": "report so far: " + name})
+    p = cclog.period_open()
+    if not p: return jsonify({"ok": False, "err": "no watch period open"}), 400
+    cclog.mark("NOTE", STATE["system"], kind2="watch period #%d ended" % p["id"])
+    pid = cclog.watch_stop()
+    name = cclog.report(period=pid)
     return jsonify({"ok": True, "report": name, "msg": "report saved: " + name})
+
+# ---- control-channel log (cclog.db): status, settings, notes, reports, CSV export
+@app.route("/api/cclog")
+def api_cclog():
+    s = cclog.status(); s["wsess"] = wsess_status()
+    return jsonify(s)
+
+@app.route("/api/cclog/settings", methods=["POST"])
+def api_cclog_settings():
+    s = cclog.settings(request.get_json(force=True, silent=True) or {})
+    if s["on"] and not cclog.ST["run"] and OP25.get("running") and not OP25.get("trbo"):
+        sid = RUN_TEMP[0] if RUN_TEMP[0] in TEMP_SYS else SYSTEMS.get("active")
+        if sid:
+            rec = SYSTEMS["systems"].get(sid) or TEMP_SYS.get(sid) or {}
+            cclog.start_run(sid, rec, CC_ONLY[0], bool(dev_sdr(rec.get("sdr") or {}).get("wideband")))
+    elif not s["on"]:
+        cclog.end_run()
+    return jsonify({"ok": True, "settings": s})
+
+@app.route("/api/cclog/note", methods=["POST"])
+def api_cclog_note():
+    txt = str((request.get_json(force=True, silent=True) or {}).get("text", "")).strip()[:200]
+    if not txt: return jsonify({"ok": False, "err": "empty note"}), 400
+    if not cclog.ST["run"]: return jsonify({"ok": False, "err": "not logging right now (no P25 system running)"}), 400
+    cclog.mark("NOTE", STATE["system"], kind2=txt)
+    return jsonify({"ok": True})
+
+def _cc_args(d):
+    return {k: d.get(k) for k in ("period", "run", "t0", "t1") if d.get(k) not in (None, "")}
+
+@app.route("/api/cclog/report", methods=["POST"])
+def api_cclog_report():
+    try: name = cclog.report(**_cc_args(request.get_json(force=True, silent=True) or {}))
+    except Exception as e: return jsonify({"ok": False, "err": str(e)}), 400
+    return jsonify({"ok": True, "report": name})
+
+@app.route("/api/cclog/events.csv")
+def api_cclog_csv():
+    a = _cc_args(request.args)
+    try: body = cclog.events_csv(watched_only=request.args.get("watched") == "1", **a)
+    except Exception as e: return jsonify({"ok": False, "err": str(e)}), 400
+    tag = ("p%s" % a["period"]) if a.get("period") else ("r%s" % a["run"]) if a.get("run") else time.strftime("%Y%m%d-%H%M%S")
+    return app.response_class(body, mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=cclog-%s.csv" % tag})
 
 @app.route("/api/report/<name>")
 def api_report(name):
@@ -3059,8 +3072,8 @@ def api_cc():
     out.update({"active": active, "systems": systems, "op25": {"running": OP25["running"], "error": OP25["error"]},
                 "cc_only": CC_ONLY[0], "pin": CC_PIN["freq"] if CC_PIN["sid"] == active else None,
                 "diag": {k: DIAG.get(k) for k in ("error_hz", "ppm", "freq", "locked", "level_db")},
-                "wsess": {"on": WSESS["on"], "start": WSESS["start"], "events": len(WSESS["events"])},
-                "reports": [r for r in _reports() if r["name"].startswith("watch-")][:12],
+                "wsess": wsess_status(),
+                "reports": [r for r in _reports() if r["name"].startswith(("watch-", "cclog-")) and r["name"].endswith(".html")][:12],
                 "scan": {"running": SCAN["running"], "phase": SCAN["phase"], "mode": SCAN["mode"], "error": SCAN["error"],
                          "seek": {k: v for k, v in SEEK.items() if k != "result"}},
                 "seek_result": SEEK["result"], "hunt": HUNT["found"], "bands": {k: v["label"] for k, v in BANDS.items()},
@@ -3237,6 +3250,14 @@ def stream():
 def _graceful(*_a):
     try: op25_stop()
     except Exception: pass
+    try: cclog.flush(2.0)                    # get the last queued log rows onto disk
+    except Exception: pass
+
+try:
+    cclog.init(os.environ.get("LG_CCLOG_DB") or os.path.join(HERE, "cclog.db"),
+               {"rid_alias": rid_alias, "tg_tag": tg_tag, "here": _here, "report_dir": REPORT_DIR, "watch": WATCH})
+except Exception as e:
+    print("cclog: disabled (%s)" % e, file=sys.stderr)
 
 atexit.register(_graceful)
 try:
