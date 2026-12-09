@@ -1302,7 +1302,7 @@ async function rdRefresh(){let r;try{r=await (await fetch('/api/radiodiag')).jso
   const ws=r.wsess, wb=document.getElementById('wsBtn');
   wb.innerHTML=ws.on?'&#9632; End watch &amp; build report':'&#9654; Start watch';wb.classList.toggle('on',ws.on);
   document.getElementById('wsStatus').textContent=ws.on?('since '+ws.start.slice(11)+' · '+ws.events+' events · '+ws.rids.length+' RID(s)'):(ws.rids.length?ws.rids.length+' RID(s) on watch':'add radio IDs above first');
-  const reps=(r.reports||[]).filter(f=>f.name.startsWith('watch-')&&f.name.endsWith('.html')).slice(0,5);
+  const reps=(r.reports||[]).filter(f=>/^(watch|cclog)-/.test(f.name)&&f.name.endsWith('.html')).slice(0,5);   // cclog- = watch periods since the CC log
   document.getElementById('wsReports').innerHTML=reps.length?('Reports:'+fileLinks(reps)):'';
   if(!document.getElementById('main').classList.contains('v-system'))return;
   const dl=r.diaglog;document.getElementById('dlBtn').innerHTML=dl.on?'&#9632; Stop diagnostics log':'&#9679; Start diagnostics log';document.getElementById('dlBtn').classList.toggle('on',dl.on);
